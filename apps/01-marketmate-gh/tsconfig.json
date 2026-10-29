@@ -1,0 +1,10 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@ghana-apps/core": ["../../packages/ghana-core/src/index.ts"]
+    }
+  },
+  "include": ["src", "vite.config.ts"]
+}

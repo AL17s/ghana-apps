@@ -8,6 +8,7 @@ dist/
 dist-ssr/
 build/
 *.local
+*.tsbuildinfo
 
 # Environment secrets (NEVER commit real .env files; only .env.example is tracked)
 .env

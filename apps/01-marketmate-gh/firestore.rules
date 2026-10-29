@@ -1,0 +1,955 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — MarketMate GH
+// ===============================================================
+//
+// All monetary amounts are stored strictly as integer pesewas (`is int`, 1 GHS = 100 pesewas).
+// Stock on hand is strictly derived from append-only `inventory_transactions` (never stored on
+// `products` or `product_variants`).
+// Historical sale totals and gross profit are strictly derived from immutable snapshots on
+// `sale_items`.
+//
+// 1. Collection: users/{uid}
+//    Fields:
+//      - uid: string (required, immutable, == uid)
+//      - fullName: string (required, 1..120 chars)
+//      - email: string (required, valid email, <= 254 chars)
+//      - platformRole: 'user' | 'admin' (required; self-create 'user' only; admin-only escalation)
+//      - activeBusinessId: string | null (optional, <= 128 chars)
+//      - onboardingCompleted: bool (optional)
+//      - createdAt: timestamp | ISO string (required, immutable)
+//      - updatedAt: timestamp | ISO string (optional/required on update)
+//
+// 2. Collection: businesses/{businessId}
+//    Fields:
+//      - id: string (required, immutable, == businessId)
+//      - ownerUid: string (required, immutable)
+//      - name: string (required, 1..150 chars)
+//      - businessType: string (required, 1..100 chars)
+//      - location: string (required, 1..200 chars)
+//      - phone: string (required, 3..30 chars)
+//      - defaultLowStockThreshold: int (required, 0..1000000)
+//      - status: 'active' | 'archived' (required)
+//      - createdAt: timestamp | ISO string (required, immutable)
+//      - updatedAt: timestamp | ISO string (required)
+//
+// 3. Collection: business_members/{memberId} (deterministic ID: {businessId}_{uid})
+//    Fields:
+//      - id: string (required, immutable, == memberId == businessId + '_' + uid)
+//      - businessId: string (required, immutable)
+//      - uid: string (required, immutable)
+//      - memberName: string (required, 1..120 chars)
+//      - memberEmail: string (required, valid email, <= 254 chars)
+//      - role: 'owner' | 'manager' | 'staff' (required)
+//      - active: bool (required)
+//      - addedByUid: string (required, 1..128 chars)
+//      - createdAt: timestamp | ISO string (required, immutable)
+//      - updatedAt: timestamp | ISO string (optional)
+//
+// 4. Collection: products/{productId} (NO stockOnHand field permitted)
+//    Fields:
+//      - id, businessId (immutable), name, category, status ('active' | 'archived'),
+//        createdByUid (immutable), createdAt (immutable), updatedAt
+//
+// 5. Collection: product_variants/{variantId} (NO stockOnHand field permitted)
+//    Fields:
+//      - id, businessId (immutable), productId (immutable), sku, variantLabel,
+//        sellingPricePesewas (int > 0), costPricePesewas (int >= 0),
+//        lowStockThreshold (int >= 0), status ('active' | 'archived'),
+//        createdAt (immutable), updatedAt
+//
+// 6. Collection: inventory_transactions/{invTxId} (APPEND-ONLY)
+//    Fields:
+//      - id, businessId, productId, variantId,
+//        txType ('RESTOCK' | 'SALE_OUT' | 'ADJUSTMENT' | 'RETURN_IN'),
+//        quantityDelta (int != 0, -100000..100000), reason,
+//        referenceSaleId (nullable), supplierId (nullable),
+//        recordedByUid, recordedByName, businessDate (YYYY-MM-DD), createdAt
+//
+// 7. Collection: sales/{saleId} (APPEND-ONLY)
+//    Fields:
+//      - id, businessId, customerId (nullable),
+//        paymentMode ('CASH' | 'MOMO' | 'CREDIT' | 'PARTIAL_CREDIT'),
+//        totalPesewas (int > 0), amountPaidPesewas (int >= 0), creditAmountPesewas (int >= 0),
+//        itemCount (int > 0), recordedByUid, recordedByName, businessDate (YYYY-MM-DD), createdAt
+//    Invariant: totalPesewas == amountPaidPesewas + creditAmountPesewas
+//
+// 8. Collection: sale_items/{saleItemId} (APPEND-ONLY — Immutable Price Snapshots)
+//    Fields:
+//      - id, businessId, saleId, productId, variantId,
+//        productNameSnapshot, variantLabelSnapshot, quantity (int > 0),
+//        unitPriceSnapshotPesewas (int > 0), unitCostSnapshotPesewas (int >= 0),
+//        lineTotalPesewas (int > 0), createdAt
+//    Invariant: lineTotalPesewas == quantity * unitPriceSnapshotPesewas
+//
+// 9. Collection: expenses/{expenseId} (APPEND-ONLY)
+//    Fields:
+//      - id, businessId, category, amountPesewas (int > 0),
+//        paymentMethod ('CASH' | 'MOMO' | 'BANK_TRANSFER'), description,
+//        recordedByUid, recordedByName, businessDate (YYYY-MM-DD), createdAt
+//
+// 10. Collection: customers/{customerId}
+//     Fields:
+//       - id, businessId (immutable), fullName, phone, area, status ('active' | 'archived'),
+//         createdByUid (immutable), createdAt (immutable), updatedAt
+//
+// 11. Collection: customer_credit/{creditId} (APPEND-ONLY)
+//     Fields:
+//       - id, businessId, customerId, saleId (nullable),
+//         entryType ('CREDIT' | 'CREDIT_REVERSAL'), amountPesewas (int > 0),
+//         dueDate (YYYY-MM-DD), note, recordedByUid, businessDate (YYYY-MM-DD), createdAt
+//
+// 12. Collection: credit_payments/{paymentId} (APPEND-ONLY)
+//     Fields:
+//       - id, businessId, customerId, entryType ('PAYMENT' | 'PAYMENT_REVERSAL'),
+//         amountPesewas (int > 0), method ('CASH' | 'MOMO' | 'BANK_TRANSFER'),
+//         referenceNote, recordedByUid, recordedByName, businessDate (YYYY-MM-DD), createdAt
+//
+// 13. Collection: suppliers/{supplierId}
+//     Fields:
+//       - id, businessId (immutable), name, contactPerson, phone, marketArea,
+//         suppliedCategories, status ('active' | 'archived'), createdAt (immutable), updatedAt
+//
+// 14. Collection: notifications/{notifId}
+//     Fields:
+//       - id, businessId (immutable), type ('LOW_STOCK' | 'OVERDUE_CREDIT' | 'SYSTEM'),
+//         title, message, read (bool), createdAt (immutable), updatedAt (optional)
+//
+// 15. Collection: settings/{businessId}
+//     Fields:
+//       - businessId (immutable), aiAssistantEnabled (bool), expenseCategories (list),
+//         updatedByUid, updatedAt, createdAt (immutable)
+//
+// 16. Collection: support_tickets/{ticketId}
+//     Fields:
+//       - id, createdByUid (immutable), businessName, subject, message,
+//         status ('open' | 'in_review' | 'resolved'), resolutionNote,
+//         createdAt (immutable), updatedAt
+//
+// 17. Collection: audit_logs/{logId} (APPEND-ONLY)
+//     Fields:
+//       - id, actorUid, actorName, businessId (nullable), action, targetId, details, createdAt
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Core Auth, Role & Tenant Isolation Helpers
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isSelf(uid) {
+      return isAuthenticated() && request.auth.uid == uid;
+    }
+
+    function isPlatformAdmin() {
+      return request.auth != null &&
+             exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+             get(/databases/$(database)/documents/users/$(request.auth.uid)).data.platformRole == 'admin';
+    }
+
+    function memberDoc(businessId) {
+      return /databases/$(database)/documents/business_members/$(businessId + '_' + request.auth.uid);
+    }
+
+    function isBusinessMember(businessId) {
+      return request.auth != null &&
+             businessId is string &&
+             businessId.size() > 0 &&
+             businessId.size() <= 128 &&
+             exists(memberDoc(businessId)) &&
+             get(memberDoc(businessId)).data.active == true;
+    }
+
+    function memberRole(businessId) {
+      return get(memberDoc(businessId)).data.role;
+    }
+
+    function isOwner(businessId) {
+      return isBusinessMember(businessId) && memberRole(businessId) == 'owner';
+    }
+
+    function isOwnerOrManager(businessId) {
+      return isBusinessMember(businessId) && memberRole(businessId) in ['owner', 'manager'];
+    }
+
+    // Allows atomic batch onboarding where businesses/{businessId} and business_members/{businessId}_{uid}
+    // are committed together with initial settings or audit_logs.
+    function isInitialOwnerBootstrap(businessId) {
+      return request.auth != null &&
+             businessId is string &&
+             businessId.size() > 0 &&
+             businessId.size() <= 128 &&
+             existsAfter(/databases/$(database)/documents/businesses/$(businessId)) &&
+             getAfter(/databases/$(database)/documents/businesses/$(businessId)).data.ownerUid == request.auth.uid &&
+             existsAfter(memberDoc(businessId)) &&
+             getAfter(memberDoc(businessId)).data.role == 'owner' &&
+             getAfter(memberDoc(businessId)).data.active == true;
+    }
+
+    // ===============================================================
+    // Common Schema, Type & Size Validation Helpers
+    // ===============================================================
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) || request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data) || request.resource.data.uid == resource.data.uid;
+    }
+
+    function isNonEmptyString(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    function isBoundedString(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    function isOptionalNullableString(data, field, maxLen) {
+      return !(field in data) ||
+             data[field] == null ||
+             (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+             email.size() >= 3 &&
+             email.size() <= 254 &&
+             email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidTimestampField(val) {
+      return val is timestamp ||
+             (val is string &&
+              val.size() >= 10 &&
+              val.size() <= 40 &&
+              val.matches("^\\d{4}-\\d{2}-\\d{2}(T\\d{2}:\\d{2}:\\d{2}.*)?$"));
+    }
+
+    function isValidYmdDate(val) {
+      return val is string &&
+             val.size() == 10 &&
+             val.matches("^\\d{4}-\\d{2}-\\d{2}$");
+    }
+
+    function isPositivePesewas(val) {
+      return val is int && val > 0 && val <= 100000000000;
+    }
+
+    function isNonNegativePesewas(val) {
+      return val is int && val >= 0 && val <= 100000000000;
+    }
+
+    function isValidStringList(listVal, minItems, maxItems, maxElemLen) {
+      return listVal is list &&
+             listVal.size() >= minItems &&
+             listVal.size() <= maxItems &&
+             (listVal.size() == 0 ||
+              (listVal[0] is string &&
+               listVal[0].size() >= 1 &&
+               listVal[0].size() <= maxElemLen &&
+               listVal[listVal.size() - 1] is string &&
+               listVal[listVal.size() - 1].size() >= 1 &&
+               listVal[listVal.size() - 1].size() <= maxElemLen));
+    }
+
+    function isValidSuppliedCategories(val) {
+      return isBoundedString(val, 300) || isValidStringList(val, 0, 30, 80);
+    }
+
+    function isValidAuditDetails(val) {
+      return isBoundedString(val, 2000) || (val is map && val.keys().size() <= 20);
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in BOTH create and update rules)
+    // ===============================================================
+
+    function isValidUser(data, uid) {
+      return hasRequiredFields(['uid', 'fullName', 'email', 'platformRole', 'createdAt']) &&
+             hasOnlyAllowedFields([
+               'uid', 'fullName', 'email', 'platformRole',
+               'activeBusinessId', 'onboardingCompleted', 'createdAt', 'updatedAt'
+             ]) &&
+             data.uid == uid &&
+             isNonEmptyString(data.uid, 128) &&
+             isNonEmptyString(data.fullName, 120) &&
+             isValidEmail(data.email) &&
+             data.platformRole in ['user', 'admin'] &&
+             isOptionalNullableString(data, 'activeBusinessId', 128) &&
+             (!('onboardingCompleted' in data) || data.onboardingCompleted is bool) &&
+             isValidTimestampField(data.createdAt) &&
+             (!('updatedAt' in data) || isValidTimestampField(data.updatedAt));
+    }
+
+    function isValidBusiness(data, businessId) {
+      return hasRequiredFields([
+               'id', 'ownerUid', 'name', 'businessType', 'location',
+               'phone', 'defaultLowStockThreshold', 'status', 'createdAt', 'updatedAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'ownerUid', 'name', 'businessType', 'location',
+               'phone', 'defaultLowStockThreshold', 'status', 'createdAt', 'updatedAt'
+             ]) &&
+             data.id == businessId &&
+             isNonEmptyString(data.id, 128) &&
+             isNonEmptyString(data.ownerUid, 128) &&
+             isNonEmptyString(data.name, 150) &&
+             isNonEmptyString(data.businessType, 100) &&
+             isNonEmptyString(data.location, 200) &&
+             data.phone is string && data.phone.size() >= 3 && data.phone.size() <= 30 &&
+             data.defaultLowStockThreshold is int &&
+             data.defaultLowStockThreshold >= 0 &&
+             data.defaultLowStockThreshold <= 1000000 &&
+             data.status in ['active', 'archived'] &&
+             isValidTimestampField(data.createdAt) &&
+             isValidTimestampField(data.updatedAt);
+    }
+
+    function isValidBusinessMember(data, memberId) {
+      return hasRequiredFields([
+               'id', 'businessId', 'uid', 'memberName', 'memberEmail',
+               'role', 'active', 'addedByUid', 'createdAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'businessId', 'uid', 'memberName', 'memberEmail',
+               'role', 'active', 'addedByUid', 'createdAt', 'updatedAt'
+             ]) &&
+             isNonEmptyString(data.businessId, 128) &&
+             isNonEmptyString(data.uid, 128) &&
+             memberId == data.businessId + '_' + data.uid &&
+             data.id == memberId &&
+             isNonEmptyString(data.memberName, 120) &&
+             isValidEmail(data.memberEmail) &&
+             data.role in ['owner', 'manager', 'staff'] &&
+             data.active is bool &&
+             isNonEmptyString(data.addedByUid, 128) &&
+             isValidTimestampField(data.createdAt) &&
+             (!('updatedAt' in data) || isValidTimestampField(data.updatedAt));
+    }
+
+    function isValidProduct(data, productId) {
+      return hasRequiredFields([
+               'id', 'businessId', 'name', 'category', 'status',
+               'createdByUid', 'createdAt', 'updatedAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'businessId', 'name', 'category', 'status',
+               'createdByUid', 'createdAt', 'updatedAt'
+             ]) &&
+             !('stockOnHand' in data) &&
+             data.id == productId &&
+             isNonEmptyString(data.id, 128) &&
+             isNonEmptyString(data.businessId, 128) &&
+             isNonEmptyString(data.name, 150) &&
+             isNonEmptyString(data.category, 100) &&
+             data.status in ['active', 'archived'] &&
+             isNonEmptyString(data.createdByUid, 128) &&
+             isValidTimestampField(data.createdAt) &&
+             isValidTimestampField(data.updatedAt);
+    }
+
+    function isValidProductVariant(data, variantId) {
+      return hasRequiredFields([
+               'id', 'businessId', 'productId', 'sku', 'variantLabel',
+               'sellingPricePesewas', 'costPricePesewas', 'lowStockThreshold',
+               'status', 'createdAt', 'updatedAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'businessId', 'productId', 'sku', 'variantLabel',
+               'sellingPricePesewas', 'costPricePesewas', 'lowStockThreshold',
+               'status', 'createdAt', 'updatedAt'
+             ]) &&
+             !('stockOnHand' in data) &&
+             data.id == variantId &&
+             isNonEmptyString(data.id, 128) &&
+             isNonEmptyString(data.businessId, 128) &&
+             isNonEmptyString(data.productId, 128) &&
+             isBoundedString(data.sku, 80) &&
+             isNonEmptyString(data.variantLabel, 120) &&
+             isPositivePesewas(data.sellingPricePesewas) &&
+             isNonNegativePesewas(data.costPricePesewas) &&
+             data.lowStockThreshold is int &&
+             data.lowStockThreshold >= 0 &&
+             data.lowStockThreshold <= 1000000 &&
+             data.status in ['active', 'archived'] &&
+             isValidTimestampField(data.createdAt) &&
+             isValidTimestampField(data.updatedAt);
+    }
+
+    function isValidInventoryTransaction(data, invTxId) {
+      return hasRequiredFields([
+               'id', 'businessId', 'productId', 'variantId', 'txType',
+               'quantityDelta', 'reason', 'recordedByUid', 'recordedByName',
+               'businessDate', 'createdAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'businessId', 'productId', 'variantId', 'txType',
+               'quantityDelta', 'reason', 'referenceSaleId', 'supplierId',
+               'recordedByUid', 'recordedByName', 'businessDate', 'createdAt'
+             ]) &&
+             data.id == invTxId &&
+             isNonEmptyString(data.id, 128) &&
+             isNonEmptyString(data.businessId, 128) &&
+             isNonEmptyString(data.productId, 128) &&
+             isNonEmptyString(data.variantId, 128) &&
+             data.txType in ['RESTOCK', 'SALE_OUT', 'ADJUSTMENT', 'RETURN_IN'] &&
+             data.quantityDelta is int &&
+             data.quantityDelta != 0 &&
+             data.quantityDelta >= -100000 &&
+             data.quantityDelta <= 100000 &&
+             (
+               (data.txType == 'SALE_OUT' && data.quantityDelta < 0) ||
+               (data.txType in ['RESTOCK', 'RETURN_IN'] && data.quantityDelta > 0) ||
+               (data.txType == 'ADJUSTMENT' && data.quantityDelta != 0)
+             ) &&
+             isBoundedString(data.reason, 500) &&
+             isOptionalNullableString(data, 'referenceSaleId', 128) &&
+             isOptionalNullableString(data, 'supplierId', 128) &&
+             isNonEmptyString(data.recordedByUid, 128) &&
+             isNonEmptyString(data.recordedByName, 120) &&
+             isValidYmdDate(data.businessDate) &&
+             isValidTimestampField(data.createdAt);
+    }
+
+    function isValidSale(data, saleId) {
+      return hasRequiredFields([
+               'id', 'businessId', 'paymentMode', 'totalPesewas',
+               'amountPaidPesewas', 'creditAmountPesewas', 'itemCount',
+               'recordedByUid', 'recordedByName', 'businessDate', 'createdAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'businessId', 'customerId', 'paymentMode', 'totalPesewas',
+               'amountPaidPesewas', 'creditAmountPesewas', 'itemCount',
+               'recordedByUid', 'recordedByName', 'businessDate', 'createdAt'
+             ]) &&
+             data.id == saleId &&
+             isNonEmptyString(data.id, 128) &&
+             isNonEmptyString(data.businessId, 128) &&
+             isOptionalNullableString(data, 'customerId', 128) &&
+             data.paymentMode in ['CASH', 'MOMO', 'CREDIT', 'PARTIAL_CREDIT'] &&
+             isPositivePesewas(data.totalPesewas) &&
+             isNonNegativePesewas(data.amountPaidPesewas) &&
+             isNonNegativePesewas(data.creditAmountPesewas) &&
+             data.totalPesewas == data.amountPaidPesewas + data.creditAmountPesewas &&
+             data.itemCount is int &&
+             data.itemCount > 0 &&
+             data.itemCount <= 1000 &&
+             isNonEmptyString(data.recordedByUid, 128) &&
+             isNonEmptyString(data.recordedByName, 120) &&
+             isValidYmdDate(data.businessDate) &&
+             isValidTimestampField(data.createdAt);
+    }
+
+    function isValidSaleItem(data, saleItemId) {
+      return hasRequiredFields([
+               'id', 'businessId', 'saleId', 'productId', 'variantId',
+               'productNameSnapshot', 'variantLabelSnapshot', 'quantity',
+               'unitPriceSnapshotPesewas', 'unitCostSnapshotPesewas',
+               'lineTotalPesewas', 'createdAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'businessId', 'saleId', 'productId', 'variantId',
+               'productNameSnapshot', 'variantLabelSnapshot', 'quantity',
+               'unitPriceSnapshotPesewas', 'unitCostSnapshotPesewas',
+               'lineTotalPesewas', 'createdAt'
+             ]) &&
+             data.id == saleItemId &&
+             isNonEmptyString(data.id, 128) &&
+             isNonEmptyString(data.businessId, 128) &&
+             isNonEmptyString(data.saleId, 128) &&
+             isNonEmptyString(data.productId, 128) &&
+             isNonEmptyString(data.variantId, 128) &&
+             isNonEmptyString(data.productNameSnapshot, 150) &&
+             isNonEmptyString(data.variantLabelSnapshot, 120) &&
+             data.quantity is int &&
+             data.quantity > 0 &&
+             data.quantity <= 100000 &&
+             isPositivePesewas(data.unitPriceSnapshotPesewas) &&
+             isNonNegativePesewas(data.unitCostSnapshotPesewas) &&
+             isPositivePesewas(data.lineTotalPesewas) &&
+             data.lineTotalPesewas == data.quantity * data.unitPriceSnapshotPesewas &&
+             isValidTimestampField(data.createdAt);
+    }
+
+    function isValidExpense(data, expenseId) {
+      return hasRequiredFields([
+               'id', 'businessId', 'category', 'amountPesewas', 'paymentMethod',
+               'description', 'recordedByUid', 'recordedByName', 'businessDate', 'createdAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'businessId', 'category', 'amountPesewas', 'paymentMethod',
+               'description', 'recordedByUid', 'recordedByName', 'businessDate', 'createdAt'
+             ]) &&
+             data.id == expenseId &&
+             isNonEmptyString(data.id, 128) &&
+             isNonEmptyString(data.businessId, 128) &&
+             isNonEmptyString(data.category, 100) &&
+             isPositivePesewas(data.amountPesewas) &&
+             data.paymentMethod in ['CASH', 'MOMO', 'BANK_TRANSFER'] &&
+             isBoundedString(data.description, 500) &&
+             isNonEmptyString(data.recordedByUid, 128) &&
+             isNonEmptyString(data.recordedByName, 120) &&
+             isValidYmdDate(data.businessDate) &&
+             isValidTimestampField(data.createdAt);
+    }
+
+    function isValidCustomer(data, customerId) {
+      return hasRequiredFields([
+               'id', 'businessId', 'fullName', 'phone', 'area',
+               'status', 'createdByUid', 'createdAt', 'updatedAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'businessId', 'fullName', 'phone', 'area',
+               'status', 'createdByUid', 'createdAt', 'updatedAt'
+             ]) &&
+             data.id == customerId &&
+             isNonEmptyString(data.id, 128) &&
+             isNonEmptyString(data.businessId, 128) &&
+             isNonEmptyString(data.fullName, 120) &&
+             isBoundedString(data.phone, 30) &&
+             isBoundedString(data.area, 150) &&
+             data.status in ['active', 'archived'] &&
+             isNonEmptyString(data.createdByUid, 128) &&
+             isValidTimestampField(data.createdAt) &&
+             isValidTimestampField(data.updatedAt);
+    }
+
+    function isValidCustomerCredit(data, creditId) {
+      return hasRequiredFields([
+               'id', 'businessId', 'customerId', 'entryType', 'amountPesewas',
+               'dueDate', 'note', 'recordedByUid', 'businessDate', 'createdAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'businessId', 'customerId', 'saleId', 'entryType', 'amountPesewas',
+               'dueDate', 'note', 'recordedByUid', 'businessDate', 'createdAt'
+             ]) &&
+             data.id == creditId &&
+             isNonEmptyString(data.id, 128) &&
+             isNonEmptyString(data.businessId, 128) &&
+             isNonEmptyString(data.customerId, 128) &&
+             isOptionalNullableString(data, 'saleId', 128) &&
+             data.entryType in ['CREDIT', 'CREDIT_REVERSAL'] &&
+             isPositivePesewas(data.amountPesewas) &&
+             isValidYmdDate(data.dueDate) &&
+             isBoundedString(data.note, 500) &&
+             isNonEmptyString(data.recordedByUid, 128) &&
+             isValidYmdDate(data.businessDate) &&
+             isValidTimestampField(data.createdAt);
+    }
+
+    function isValidCreditPayment(data, paymentId) {
+      return hasRequiredFields([
+               'id', 'businessId', 'customerId', 'entryType', 'amountPesewas',
+               'method', 'referenceNote', 'recordedByUid', 'recordedByName',
+               'businessDate', 'createdAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'businessId', 'customerId', 'entryType', 'amountPesewas',
+               'method', 'referenceNote', 'recordedByUid', 'recordedByName',
+               'businessDate', 'createdAt'
+             ]) &&
+             data.id == paymentId &&
+             isNonEmptyString(data.id, 128) &&
+             isNonEmptyString(data.businessId, 128) &&
+             isNonEmptyString(data.customerId, 128) &&
+             data.entryType in ['PAYMENT', 'PAYMENT_REVERSAL'] &&
+             isPositivePesewas(data.amountPesewas) &&
+             data.method in ['CASH', 'MOMO', 'BANK_TRANSFER'] &&
+             isBoundedString(data.referenceNote, 500) &&
+             isNonEmptyString(data.recordedByUid, 128) &&
+             isNonEmptyString(data.recordedByName, 120) &&
+             isValidYmdDate(data.businessDate) &&
+             isValidTimestampField(data.createdAt);
+    }
+
+    function isValidSupplier(data, supplierId) {
+      return hasRequiredFields([
+               'id', 'businessId', 'name', 'contactPerson', 'phone',
+               'marketArea', 'suppliedCategories', 'status', 'createdAt', 'updatedAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'businessId', 'name', 'contactPerson', 'phone',
+               'marketArea', 'suppliedCategories', 'status', 'createdAt', 'updatedAt'
+             ]) &&
+             data.id == supplierId &&
+             isNonEmptyString(data.id, 128) &&
+             isNonEmptyString(data.businessId, 128) &&
+             isNonEmptyString(data.name, 150) &&
+             isBoundedString(data.contactPerson, 120) &&
+             isBoundedString(data.phone, 30) &&
+             isBoundedString(data.marketArea, 150) &&
+             isValidSuppliedCategories(data.suppliedCategories) &&
+             data.status in ['active', 'archived'] &&
+             isValidTimestampField(data.createdAt) &&
+             isValidTimestampField(data.updatedAt);
+    }
+
+    function isValidNotification(data, notifId) {
+      return hasRequiredFields([
+               'id', 'businessId', 'type', 'title', 'message', 'read', 'createdAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'businessId', 'type', 'title', 'message', 'read', 'createdAt', 'updatedAt'
+             ]) &&
+             data.id == notifId &&
+             isNonEmptyString(data.id, 128) &&
+             isNonEmptyString(data.businessId, 128) &&
+             data.type in ['LOW_STOCK', 'OVERDUE_CREDIT', 'SYSTEM'] &&
+             isNonEmptyString(data.title, 160) &&
+             isNonEmptyString(data.message, 1000) &&
+             data.read is bool &&
+             isValidTimestampField(data.createdAt) &&
+             (!('updatedAt' in data) || isValidTimestampField(data.updatedAt));
+    }
+
+    function isValidSettings(data, businessId) {
+      return hasRequiredFields([
+               'businessId', 'aiAssistantEnabled', 'expenseCategories',
+               'updatedByUid', 'updatedAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'businessId', 'aiAssistantEnabled', 'expenseCategories',
+               'updatedByUid', 'updatedAt', 'createdAt'
+             ]) &&
+             (!('id' in data) || data.id == businessId) &&
+             data.businessId == businessId &&
+             isNonEmptyString(data.businessId, 128) &&
+             data.aiAssistantEnabled is bool &&
+             isValidStringList(data.expenseCategories, 0, 50, 80) &&
+             isNonEmptyString(data.updatedByUid, 128) &&
+             isValidTimestampField(data.updatedAt) &&
+             (!('createdAt' in data) || isValidTimestampField(data.createdAt));
+    }
+
+    function isValidSupportTicket(data, ticketId) {
+      return hasRequiredFields([
+               'id', 'createdByUid', 'businessName', 'subject',
+               'message', 'status', 'createdAt', 'updatedAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'createdByUid', 'businessName', 'subject',
+               'message', 'status', 'resolutionNote', 'createdAt', 'updatedAt'
+             ]) &&
+             data.id == ticketId &&
+             isNonEmptyString(data.id, 128) &&
+             isNonEmptyString(data.createdByUid, 128) &&
+             isNonEmptyString(data.businessName, 150) &&
+             isNonEmptyString(data.subject, 200) &&
+             isNonEmptyString(data.message, 4000) &&
+             data.status in ['open', 'in_review', 'resolved'] &&
+             isOptionalNullableString(data, 'resolutionNote', 2000) &&
+             isValidTimestampField(data.createdAt) &&
+             isValidTimestampField(data.updatedAt);
+    }
+
+    function isValidAuditLog(data, logId) {
+      return hasRequiredFields([
+               'id', 'actorUid', 'actorName', 'action', 'targetId', 'details', 'createdAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'actorUid', 'actorName', 'businessId',
+               'action', 'targetId', 'details', 'createdAt'
+             ]) &&
+             data.id == logId &&
+             isNonEmptyString(data.id, 128) &&
+             isNonEmptyString(data.actorUid, 128) &&
+             isNonEmptyString(data.actorName, 120) &&
+             isOptionalNullableString(data, 'businessId', 128) &&
+             isNonEmptyString(data.action, 120) &&
+             (data.targetId == null || isBoundedString(data.targetId, 128)) &&
+             isValidAuditDetails(data.details) &&
+             isValidTimestampField(data.createdAt);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. User Profiles — PII protected; self-access or platform admin only
+    match /users/{uid} {
+      allow read: if isSelf(uid) || isPlatformAdmin();
+
+      allow create: if isSelf(uid) &&
+                       uidUnchanged() &&
+                       isValidUser(request.resource.data, uid) &&
+                       request.resource.data.platformRole == 'user';
+
+      allow update: if isAuthenticated() &&
+                       uidNotModified() &&
+                       isValidUser(request.resource.data, uid) &&
+                       areImmutableFieldsUnchanged(['uid', 'createdAt']) &&
+                       ((isSelf(uid) && request.resource.data.platformRole == resource.data.platformRole) ||
+                        isPlatformAdmin());
+
+      allow delete: if false;
+    }
+
+    // 2. Businesses — Private to active business members & owner (platform admin blocked)
+    match /businesses/{businessId} {
+      allow read: if isBusinessMember(businessId) ||
+                     (isAuthenticated() && resource.data.ownerUid == request.auth.uid);
+
+      allow create: if isAuthenticated() &&
+                       isValidBusiness(request.resource.data, businessId) &&
+                       request.resource.data.ownerUid == request.auth.uid &&
+                       request.resource.data.id == businessId;
+
+      allow update: if isOwner(businessId) &&
+                       isValidBusiness(request.resource.data, businessId) &&
+                       areImmutableFieldsUnchanged(['id', 'ownerUid', 'createdAt']);
+
+      allow delete: if false;
+    }
+
+    // 3. Business Members — Deterministic ID `{businessId}_{uid}`
+    match /business_members/{memberId} {
+      allow read: if isAuthenticated() &&
+                     (resource.data.uid == request.auth.uid ||
+                      isBusinessMember(resource.data.businessId));
+
+      allow create: if isAuthenticated() &&
+                       isValidBusinessMember(request.resource.data, memberId) &&
+                       request.resource.data.addedByUid == request.auth.uid &&
+                       (
+                         // Initial owner bootstrap (batch or sequential after business creation)
+                         (
+                           request.resource.data.uid == request.auth.uid &&
+                           request.resource.data.role == 'owner' &&
+                           request.resource.data.active == true &&
+                           existsAfter(/databases/$(database)/documents/businesses/$(request.resource.data.businessId)) &&
+                           getAfter(/databases/$(database)/documents/businesses/$(request.resource.data.businessId)).data.ownerUid == request.auth.uid
+                         ) ||
+                         // Existing business owner adding staff/managers
+                         isOwner(request.resource.data.businessId)
+                       );
+
+      allow update: if isOwner(resource.data.businessId) &&
+                       isValidBusinessMember(request.resource.data, memberId) &&
+                       areImmutableFieldsUnchanged(['id', 'businessId', 'uid']);
+
+      allow delete: if false;
+    }
+
+    // 4. Products — Derived stock only (no stockOnHand); Owner/Manager write, Staff read-only
+    match /products/{productId} {
+      allow read: if isBusinessMember(resource.data.businessId);
+
+      allow create: if isOwnerOrManager(request.resource.data.businessId) &&
+                       isValidProduct(request.resource.data, productId) &&
+                       request.resource.data.createdByUid == request.auth.uid;
+
+      allow update: if isOwnerOrManager(resource.data.businessId) &&
+                       isValidProduct(request.resource.data, productId) &&
+                       areImmutableFieldsUnchanged(['id', 'businessId', 'createdByUid', 'createdAt']);
+
+      allow delete: if false;
+    }
+
+    // 5. Product Variants — Derived stock only (no stockOnHand); Staff CANNOT edit prices
+    match /product_variants/{variantId} {
+      allow read: if isBusinessMember(resource.data.businessId);
+
+      allow create: if isOwnerOrManager(request.resource.data.businessId) &&
+                       isValidProductVariant(request.resource.data, variantId);
+
+      allow update: if isOwnerOrManager(resource.data.businessId) &&
+                       isValidProductVariant(request.resource.data, variantId) &&
+                       areImmutableFieldsUnchanged(['id', 'businessId', 'productId', 'createdAt']);
+
+      allow delete: if false;
+    }
+
+    // 6. Inventory Transactions — APPEND-ONLY ledger
+    match /inventory_transactions/{invTxId} {
+      allow read: if isBusinessMember(resource.data.businessId);
+
+      allow create: if isBusinessMember(request.resource.data.businessId) &&
+                       isValidInventoryTransaction(request.resource.data, invTxId) &&
+                       request.resource.data.recordedByUid == request.auth.uid &&
+                       (
+                         (request.resource.data.txType == 'SALE_OUT' &&
+                          request.resource.data.quantityDelta < 0) ||
+                         (isOwnerOrManager(request.resource.data.businessId) &&
+                          request.resource.data.txType in ['RESTOCK', 'ADJUSTMENT', 'RETURN_IN'])
+                       );
+
+      allow update, delete: if false;
+    }
+
+    // 7. Sales — APPEND-ONLY header with payment split arithmetic invariant
+    match /sales/{saleId} {
+      allow read: if isBusinessMember(resource.data.businessId);
+
+      allow create: if isBusinessMember(request.resource.data.businessId) &&
+                       isValidSale(request.resource.data, saleId) &&
+                       request.resource.data.recordedByUid == request.auth.uid;
+
+      allow update, delete: if false;
+    }
+
+    // 8. Sale Items — APPEND-ONLY price snapshots with line total arithmetic invariant
+    match /sale_items/{saleItemId} {
+      allow read: if isBusinessMember(resource.data.businessId);
+
+      allow create: if isBusinessMember(request.resource.data.businessId) &&
+                       isValidSaleItem(request.resource.data, saleItemId);
+
+      allow update, delete: if false;
+    }
+
+    // 9. Expenses — APPEND-ONLY ledger
+    match /expenses/{expenseId} {
+      allow read: if isBusinessMember(resource.data.businessId);
+
+      allow create: if isBusinessMember(request.resource.data.businessId) &&
+                       isValidExpense(request.resource.data, expenseId) &&
+                       request.resource.data.recordedByUid == request.auth.uid;
+
+      allow update, delete: if false;
+    }
+
+    // 10. Customers — Scoped to active business members
+    match /customers/{customerId} {
+      allow read: if isBusinessMember(resource.data.businessId);
+
+      allow create: if isBusinessMember(request.resource.data.businessId) &&
+                       isValidCustomer(request.resource.data, customerId) &&
+                       request.resource.data.createdByUid == request.auth.uid;
+
+      allow update: if isBusinessMember(resource.data.businessId) &&
+                       isValidCustomer(request.resource.data, customerId) &&
+                       areImmutableFieldsUnchanged(['id', 'businessId', 'createdByUid', 'createdAt']);
+
+      allow delete: if false;
+    }
+
+    // 11. Customer Credit — APPEND-ONLY debt ledger
+    match /customer_credit/{creditId} {
+      allow read: if isBusinessMember(resource.data.businessId);
+
+      allow create: if isBusinessMember(request.resource.data.businessId) &&
+                       isValidCustomerCredit(request.resource.data, creditId) &&
+                       request.resource.data.recordedByUid == request.auth.uid;
+
+      allow update, delete: if false;
+    }
+
+    // 12. Credit Payments — APPEND-ONLY repayment ledger
+    match /credit_payments/{paymentId} {
+      allow read: if isBusinessMember(resource.data.businessId);
+
+      allow create: if isBusinessMember(request.resource.data.businessId) &&
+                       isValidCreditPayment(request.resource.data, paymentId) &&
+                       request.resource.data.recordedByUid == request.auth.uid;
+
+      allow update, delete: if false;
+    }
+
+    // 13. Suppliers — Owner/Manager write, Staff read-only
+    match /suppliers/{supplierId} {
+      allow read: if isBusinessMember(resource.data.businessId);
+
+      allow create: if isOwnerOrManager(request.resource.data.businessId) &&
+                       isValidSupplier(request.resource.data, supplierId);
+
+      allow update: if isOwnerOrManager(resource.data.businessId) &&
+                       isValidSupplier(request.resource.data, supplierId) &&
+                       areImmutableFieldsUnchanged(['id', 'businessId', 'createdAt']);
+
+      allow delete: if false;
+    }
+
+    // 14. Notifications — Scoped to business members; immutable metadata on read-toggle
+    match /notifications/{notifId} {
+      allow read: if isBusinessMember(resource.data.businessId);
+
+      allow create: if isBusinessMember(request.resource.data.businessId) &&
+                       isValidNotification(request.resource.data, notifId);
+
+      allow update: if isBusinessMember(resource.data.businessId) &&
+                       isValidNotification(request.resource.data, notifId) &&
+                       areImmutableFieldsUnchanged(['id', 'businessId', 'type', 'title', 'message', 'createdAt']);
+
+      allow delete: if false;
+    }
+
+    // 15. Business Settings — Read by active members; created/updated by Owner only
+    match /settings/{businessId} {
+      allow read: if isBusinessMember(businessId);
+
+      allow create: if (isOwner(businessId) || isInitialOwnerBootstrap(businessId)) &&
+                       isValidSettings(request.resource.data, businessId) &&
+                       request.resource.data.updatedByUid == request.auth.uid;
+
+      allow update: if isOwner(businessId) &&
+                       isValidSettings(request.resource.data, businessId) &&
+                       request.resource.data.updatedByUid == request.auth.uid &&
+                       areImmutableFieldsUnchanged(['businessId', 'createdAt']);
+
+      allow delete: if false;
+    }
+
+    // 16. Support Tickets — Isolated to ticket creator and Platform Admin
+    match /support_tickets/{ticketId} {
+      allow read: if isAuthenticated() &&
+                     (resource.data.createdByUid == request.auth.uid || isPlatformAdmin());
+
+      allow create: if isAuthenticated() &&
+                       isValidSupportTicket(request.resource.data, ticketId) &&
+                       request.resource.data.createdByUid == request.auth.uid &&
+                       request.resource.data.status == 'open';
+
+      allow update: if isPlatformAdmin() &&
+                       isValidSupportTicket(request.resource.data, ticketId) &&
+                       areImmutableFieldsUnchanged(['id', 'createdByUid', 'businessName', 'subject', 'message', 'createdAt']);
+
+      allow delete: if false;
+    }
+
+    // 17. Audit Logs — APPEND-ONLY; readable by Platform Admin or Business Owner
+    match /audit_logs/{logId} {
+      allow read: if isPlatformAdmin() ||
+                     (resource.data.businessId is string && isOwner(resource.data.businessId));
+
+      allow create: if isAuthenticated() &&
+                       isValidAuditLog(request.resource.data, logId) &&
+                       request.resource.data.actorUid == request.auth.uid &&
+                       (
+                         isPlatformAdmin() ||
+                         (
+                           request.resource.data.businessId is string &&
+                           (isBusinessMember(request.resource.data.businessId) ||
+                            isInitialOwnerBootstrap(request.resource.data.businessId))
+                         )
+                       );
+
+      allow update, delete: if false;
+    }
+
+    // Default Deny — Reject all unmatched paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
