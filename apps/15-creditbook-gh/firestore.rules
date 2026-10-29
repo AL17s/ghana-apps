@@ -1,0 +1,592 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — CreditBook GH (Append-Only Debt Ledger)
+// ===============================================================
+//
+// Collection: users/{uid}
+//   - uid: string (required, immutable, == uid)
+//   - fullName: string (required, 1..120 chars)
+//   - email: string (required, 3..200 chars)
+//   - platformRole: 'user' | 'admin' (required; self-create restricted to 'user')
+//   - activeBusinessId: string | null (optional, 1..128 chars)
+//   - createdAt: string (optional, immutable, 1..64 chars)
+//   - updatedAt: string (optional, 1..64 chars)
+//
+// Collection: businesses/{businessId}
+//   - id: string (required, immutable, == businessId)
+//   - ownerUid: string (required, immutable, == request.auth.uid on create)
+//   - name: string (required, 2..120 chars)
+//   - category: string (optional, 0..120 chars)
+//   - location: string (optional, 0..200 chars)
+//   - phone: string (optional, 0..40 chars)
+//   - defaultDueDays: int (required, 1..365)
+//   - status: 'active' | 'archived' (required)
+//   - createdAt: string (optional, immutable, 1..64 chars)
+//   - updatedAt: string (optional, 1..64 chars)
+//
+// Collection: business_members/{memberId} (ID pattern: {businessId}_{uid})
+//   - id: string (optional, == memberId)
+//   - businessId: string (required, immutable, 1..128 chars)
+//   - uid: string (required, immutable, 1..128 chars)
+//   - memberName: string (optional, 1..120 chars)
+//   - memberEmail: string (optional, 3..200 chars)
+//   - role: 'owner' | 'staff' (required)
+//   - active: bool (required)
+//   - addedByUid: string (required, 1..128 chars)
+//   - createdAt: string (optional, immutable, 1..64 chars)
+//   - updatedAt: string (optional, 1..64 chars)
+//
+// Collection: customers/{customerId}
+//   - id: string (optional, immutable, == customerId)
+//   - businessId: string (required, immutable, 1..128 chars)
+//   - fullName: string (required, 1..120 chars)
+//   - phone: string (optional, 0..40 chars)
+//   - landmarkOrArea: string (optional, 0..200 chars)
+//   - creditLimitPesewas: int (required, 0..1000000000)
+//   - status: 'active' | 'archived' (required)
+//   - createdByUid: string (required, immutable, 1..128 chars)
+//   - createdAt: string (optional, immutable, 1..64 chars)
+//   - updatedAt: string (optional, 1..64 chars)
+//   * NOTE: Mutable balance fields are strictly prohibited; balances are derived from ledger entries.
+//
+// Collection: credit_transactions/{txId} (APPEND-ONLY — Never Updated or Deleted)
+//   - id: string (optional, == txId)
+//   - businessId: string (required, 1..128 chars)
+//   - customerId: string (optional, 1..128 chars)
+//   - entryType: 'CREDIT' | 'CREDIT_REVERSAL' (required)
+//   - amountPesewas: int (required, 1..1000000000)
+//   - itemsSummary: string (required, 1..500 chars)
+//   - dueDate: string (required, YYYY-MM-DD, size == 10)
+//   - reversesEntryId: string | null (required non-empty when entryType == 'CREDIT_REVERSAL')
+//   - reversalReason: string | null (required >= 3 chars when entryType == 'CREDIT_REVERSAL')
+//   - recordedByUid: string (required, == request.auth.uid)
+//   - recordedByName: string (optional, 1..120 chars)
+//   - businessDate: string (optional, 1..32 chars)
+//   - createdAt: string (optional, 1..64 chars)
+//
+// Collection: payments/{paymentId} (APPEND-ONLY — Never Updated or Deleted)
+//   - id: string (optional, == paymentId)
+//   - businessId: string (required, 1..128 chars)
+//   - customerId: string (optional, 1..128 chars)
+//   - entryType: 'PAYMENT' | 'PAYMENT_REVERSAL' (required)
+//   - amountPesewas: int (required, 1..1000000000)
+//   - method: 'CASH' | 'MOMO' | 'BANK_TRANSFER' (required)
+//   - referenceNote: string | null (optional, 0..300 chars)
+//   - reversesEntryId: string | null (required non-empty when entryType == 'PAYMENT_REVERSAL')
+//   - reversalReason: string | null (required >= 3 chars when entryType == 'PAYMENT_REVERSAL')
+//   - recordedByUid: string (required, == request.auth.uid)
+//   - recordedByName: string (optional, 1..120 chars)
+//   - businessDate: string (optional, 1..32 chars)
+//   - createdAt: string (optional, 1..64 chars)
+//
+// Collection: reminders/{reminderId} (APPEND-ONLY — Never Updated or Deleted)
+//   - id: string (optional, == reminderId)
+//   - businessId: string (required, 1..128 chars)
+//   - customerId: string (optional, 1..128 chars)
+//   - channel: 'WHATSAPP' | 'SMS' | 'CALL_LOG' (required)
+//   - messageText: string (required, 1..1000 chars)
+//   - snapshotBalancePesewas: int (required, 0..10000000000)
+//   - createdByUid: string (required, == request.auth.uid)
+//   - createdAt: string (optional, 1..64 chars)
+//
+// Collection: settings/{businessId}
+//   - businessId: string (required, == businessId)
+//   - politeReminderTone: 'FORMAL' | 'FRIENDLY_GHANA' (optional)
+//   - overdueGraceDays: int (required, 0..30)
+//   - aiWordingEnabled: bool (required)
+//   - updatedByUid: string (optional, 1..128 chars)
+//   - updatedAt: string (optional, 1..64 chars)
+//   - createdAt: string (optional, 1..64 chars)
+//
+// Collection: support_tickets/{ticketId}
+//   - createdByUid: string (required, immutable, == request.auth.uid on create)
+//   - subject: string (required, 3..200 chars)
+//   - status: 'open' | 'in_review' | 'resolved' (required; 'open' on create)
+//   - message / description / adminNotes / resolutionNote / metadata strings (optional, bounded)
+//
+// Collection: audit_logs/{logId} (APPEND-ONLY — Never Updated or Deleted)
+//   - actorUid: string (required, == request.auth.uid)
+//   - businessId: string | null (optional for platform admin, required string for business member)
+//   - action: string (required, 2..120 chars)
+//   - targetId / details / createdAt (optional, bounded)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isAuthenticated() && request.auth.uid == uid;
+    }
+
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    function isBoundedString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOptionalBoundedString(data, field, minLen, maxLen) {
+      return !(field in data) || data[field] == null || isBoundedString(data[field], minLen, maxLen);
+    }
+
+    function isImmutableFieldUnchanged(field) {
+      return !(field in resource.data) || request.resource.data[field] == resource.data[field];
+    }
+
+    // Platform Administrator lookup
+    function isPlatformAdmin() {
+      return request.auth != null &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.platformRole == 'admin';
+    }
+
+    // Tenant Isolation Helpers (deterministic ID: {businessId}_{uid})
+    function memberDoc(businessId) {
+      return /databases/$(database)/documents/business_members/$(businessId + '_' + request.auth.uid);
+    }
+
+    function isBusinessMember(businessId) {
+      return request.auth != null &&
+        businessId is string &&
+        exists(memberDoc(businessId)) &&
+        get(memberDoc(businessId)).data.active == true;
+    }
+
+    function isBusinessOwner(businessId) {
+      return isBusinessMember(businessId) &&
+        get(memberDoc(businessId)).data.role == 'owner';
+    }
+
+    // ===============================================================
+    // Domain Validators (Applied on both Create and Update)
+    // ===============================================================
+
+    function isValidUser(data, uid) {
+      return hasOnlyAllowedFields(data, [
+          'uid', 'fullName', 'email', 'platformRole', 'activeBusinessId', 'createdAt', 'updatedAt'
+        ]) &&
+        hasRequiredFields(data, ['uid', 'fullName', 'email', 'platformRole']) &&
+        data.uid == uid &&
+        isBoundedString(data.fullName, 1, 120) &&
+        isBoundedString(data.email, 3, 200) &&
+        data.platformRole in ['user', 'admin'] &&
+        isOptionalBoundedString(data, 'activeBusinessId', 1, 128) &&
+        isOptionalBoundedString(data, 'createdAt', 1, 64) &&
+        isOptionalBoundedString(data, 'updatedAt', 1, 64);
+    }
+
+    function isValidBusiness(data, businessId) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'ownerUid', 'name', 'category', 'location', 'phone',
+          'defaultDueDays', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        hasRequiredFields(data, ['id', 'ownerUid', 'name', 'defaultDueDays', 'status']) &&
+        data.id == businessId &&
+        isBoundedString(data.id, 1, 128) &&
+        isBoundedString(data.ownerUid, 1, 128) &&
+        isBoundedString(data.name, 2, 120) &&
+        data.defaultDueDays is int &&
+        data.defaultDueDays >= 1 &&
+        data.defaultDueDays <= 365 &&
+        data.status in ['active', 'archived'] &&
+        isOptionalBoundedString(data, 'category', 0, 120) &&
+        isOptionalBoundedString(data, 'location', 0, 200) &&
+        isOptionalBoundedString(data, 'phone', 0, 40) &&
+        isOptionalBoundedString(data, 'createdAt', 1, 64) &&
+        isOptionalBoundedString(data, 'updatedAt', 1, 64);
+    }
+
+    function isValidBusinessMember(data, memberId) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'businessId', 'uid', 'memberName', 'memberEmail',
+          'role', 'active', 'addedByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        hasRequiredFields(data, ['businessId', 'uid', 'role', 'active', 'addedByUid']) &&
+        isBoundedString(data.businessId, 1, 128) &&
+        isBoundedString(data.uid, 1, 128) &&
+        memberId == data.businessId + '_' + data.uid &&
+        data.role in ['owner', 'staff'] &&
+        data.active is bool &&
+        isBoundedString(data.addedByUid, 1, 128) &&
+        (!('id' in data) || data.id == memberId) &&
+        isOptionalBoundedString(data, 'memberName', 1, 120) &&
+        isOptionalBoundedString(data, 'memberEmail', 3, 200) &&
+        isOptionalBoundedString(data, 'createdAt', 1, 64) &&
+        isOptionalBoundedString(data, 'updatedAt', 1, 64);
+    }
+
+    function isValidCustomer(data, customerId) {
+      // Strictly prohibits any mutable balance/debt fields on customer documents
+      return hasOnlyAllowedFields(data, [
+          'id', 'businessId', 'fullName', 'phone', 'landmarkOrArea',
+          'creditLimitPesewas', 'status', 'createdByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        hasRequiredFields(data, [
+          'businessId', 'fullName', 'creditLimitPesewas', 'status', 'createdByUid'
+        ]) &&
+        (!('id' in data) || data.id == customerId) &&
+        isBoundedString(data.businessId, 1, 128) &&
+        isBoundedString(data.fullName, 1, 120) &&
+        data.creditLimitPesewas is int &&
+        data.creditLimitPesewas >= 0 &&
+        data.creditLimitPesewas <= 1000000000 &&
+        data.status in ['active', 'archived'] &&
+        isBoundedString(data.createdByUid, 1, 128) &&
+        isOptionalBoundedString(data, 'phone', 0, 40) &&
+        isOptionalBoundedString(data, 'landmarkOrArea', 0, 200) &&
+        isOptionalBoundedString(data, 'createdAt', 1, 64) &&
+        isOptionalBoundedString(data, 'updatedAt', 1, 64);
+    }
+
+    function isValidCreditTransaction(data, txId) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'businessId', 'customerId', 'entryType', 'amountPesewas',
+          'itemsSummary', 'dueDate', 'reversesEntryId', 'reversalReason',
+          'recordedByUid', 'recordedByName', 'businessDate', 'createdAt', 'note'
+        ]) &&
+        hasRequiredFields(data, [
+          'businessId', 'entryType', 'amountPesewas', 'itemsSummary', 'dueDate', 'recordedByUid'
+        ]) &&
+        (!('id' in data) || data.id == txId) &&
+        isBoundedString(data.businessId, 1, 128) &&
+        isOptionalBoundedString(data, 'customerId', 1, 128) &&
+        data.entryType in ['CREDIT', 'CREDIT_REVERSAL'] &&
+        data.amountPesewas is int &&
+        data.amountPesewas > 0 &&
+        data.amountPesewas <= 1000000000 &&
+        isBoundedString(data.itemsSummary, 1, 500) &&
+        data.dueDate is string &&
+        data.dueDate.size() == 10 &&
+        data.dueDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        isBoundedString(data.recordedByUid, 1, 128) &&
+        isOptionalBoundedString(data, 'reversesEntryId', 0, 128) &&
+        isOptionalBoundedString(data, 'reversalReason', 0, 500) &&
+        (
+          data.entryType == 'CREDIT' ||
+          (
+            isBoundedString(data.reversesEntryId, 1, 128) &&
+            isBoundedString(data.reversalReason, 3, 500)
+          )
+        ) &&
+        isOptionalBoundedString(data, 'recordedByName', 1, 120) &&
+        isOptionalBoundedString(data, 'businessDate', 1, 32) &&
+        isOptionalBoundedString(data, 'createdAt', 1, 64) &&
+        isOptionalBoundedString(data, 'note', 0, 500);
+    }
+
+    function isValidPayment(data, paymentId) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'businessId', 'customerId', 'entryType', 'amountPesewas',
+          'method', 'referenceNote', 'reversesEntryId', 'reversalReason',
+          'recordedByUid', 'recordedByName', 'businessDate', 'createdAt'
+        ]) &&
+        hasRequiredFields(data, [
+          'businessId', 'entryType', 'amountPesewas', 'method', 'recordedByUid'
+        ]) &&
+        (!('id' in data) || data.id == paymentId) &&
+        isBoundedString(data.businessId, 1, 128) &&
+        isOptionalBoundedString(data, 'customerId', 1, 128) &&
+        data.entryType in ['PAYMENT', 'PAYMENT_REVERSAL'] &&
+        data.amountPesewas is int &&
+        data.amountPesewas > 0 &&
+        data.amountPesewas <= 1000000000 &&
+        data.method in ['CASH', 'MOMO', 'BANK_TRANSFER'] &&
+        isBoundedString(data.recordedByUid, 1, 128) &&
+        isOptionalBoundedString(data, 'referenceNote', 0, 300) &&
+        isOptionalBoundedString(data, 'reversesEntryId', 0, 128) &&
+        isOptionalBoundedString(data, 'reversalReason', 0, 500) &&
+        (
+          data.entryType == 'PAYMENT' ||
+          (
+            isBoundedString(data.reversesEntryId, 1, 128) &&
+            isBoundedString(data.reversalReason, 3, 500)
+          )
+        ) &&
+        isOptionalBoundedString(data, 'recordedByName', 1, 120) &&
+        isOptionalBoundedString(data, 'businessDate', 1, 32) &&
+        isOptionalBoundedString(data, 'createdAt', 1, 64);
+    }
+
+    function isValidReminder(data, reminderId) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'businessId', 'customerId', 'customerName', 'customerPhone',
+          'channel', 'messageText', 'snapshotBalancePesewas',
+          'createdByUid', 'createdByName', 'createdAt'
+        ]) &&
+        hasRequiredFields(data, [
+          'businessId', 'channel', 'messageText', 'snapshotBalancePesewas', 'createdByUid'
+        ]) &&
+        (!('id' in data) || data.id == reminderId) &&
+        isBoundedString(data.businessId, 1, 128) &&
+        isOptionalBoundedString(data, 'customerId', 1, 128) &&
+        isOptionalBoundedString(data, 'customerName', 1, 120) &&
+        isOptionalBoundedString(data, 'customerPhone', 0, 40) &&
+        data.channel in ['WHATSAPP', 'SMS', 'CALL_LOG'] &&
+        isBoundedString(data.messageText, 1, 1000) &&
+        data.snapshotBalancePesewas is int &&
+        data.snapshotBalancePesewas >= 0 &&
+        data.snapshotBalancePesewas <= 10000000000 &&
+        isBoundedString(data.createdByUid, 1, 128) &&
+        isOptionalBoundedString(data, 'createdByName', 1, 120) &&
+        isOptionalBoundedString(data, 'createdAt', 1, 64);
+    }
+
+    function isValidSettings(data, businessId) {
+      return hasOnlyAllowedFields(data, [
+          'businessId', 'politeReminderTone', 'overdueGraceDays',
+          'aiWordingEnabled', 'updatedByUid', 'updatedAt', 'createdAt'
+        ]) &&
+        hasRequiredFields(data, ['businessId', 'overdueGraceDays', 'aiWordingEnabled']) &&
+        data.businessId == businessId &&
+        data.overdueGraceDays is int &&
+        data.overdueGraceDays >= 0 &&
+        data.overdueGraceDays <= 30 &&
+        data.aiWordingEnabled is bool &&
+        (!('politeReminderTone' in data) || data.politeReminderTone in ['FORMAL', 'FRIENDLY_GHANA']) &&
+        isOptionalBoundedString(data, 'updatedByUid', 1, 128) &&
+        isOptionalBoundedString(data, 'updatedAt', 1, 64) &&
+        isOptionalBoundedString(data, 'createdAt', 1, 64);
+    }
+
+    function isValidSupportTicket(data, ticketId) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'businessId', 'businessName', 'createdByUid', 'createdByName',
+          'createdByEmail', 'category', 'priority', 'subject', 'message',
+          'description', 'status', 'adminNotes', 'resolutionNote',
+          'resolvedByUid', 'createdAt', 'updatedAt', 'resolvedAt'
+        ]) &&
+        hasRequiredFields(data, ['createdByUid', 'subject', 'status']) &&
+        (!('id' in data) || data.id == ticketId) &&
+        isBoundedString(data.createdByUid, 1, 128) &&
+        isBoundedString(data.subject, 3, 200) &&
+        data.status in ['open', 'in_review', 'resolved'] &&
+        isOptionalBoundedString(data, 'businessId', 1, 128) &&
+        isOptionalBoundedString(data, 'businessName', 1, 120) &&
+        isOptionalBoundedString(data, 'createdByName', 1, 120) &&
+        isOptionalBoundedString(data, 'createdByEmail', 3, 200) &&
+        isOptionalBoundedString(data, 'category', 1, 80) &&
+        isOptionalBoundedString(data, 'priority', 1, 40) &&
+        isOptionalBoundedString(data, 'message', 0, 2000) &&
+        isOptionalBoundedString(data, 'description', 0, 2000) &&
+        isOptionalBoundedString(data, 'adminNotes', 0, 2000) &&
+        isOptionalBoundedString(data, 'resolutionNote', 0, 2000) &&
+        isOptionalBoundedString(data, 'resolvedByUid', 1, 128) &&
+        isOptionalBoundedString(data, 'createdAt', 1, 64) &&
+        isOptionalBoundedString(data, 'updatedAt', 1, 64) &&
+        isOptionalBoundedString(data, 'resolvedAt', 1, 64);
+    }
+
+    function isValidAuditLog(data, logId) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'actorUid', 'actorName', 'actorRole', 'businessId',
+          'action', 'entityType', 'targetType', 'targetId',
+          'details', 'summary', 'createdAt'
+        ]) &&
+        hasRequiredFields(data, ['actorUid', 'action']) &&
+        (!('id' in data) || data.id == logId) &&
+        isBoundedString(data.actorUid, 1, 128) &&
+        isBoundedString(data.action, 2, 120) &&
+        isOptionalBoundedString(data, 'actorName', 1, 120) &&
+        isOptionalBoundedString(data, 'actorRole', 1, 40) &&
+        isOptionalBoundedString(data, 'businessId', 1, 128) &&
+        isOptionalBoundedString(data, 'entityType', 1, 80) &&
+        isOptionalBoundedString(data, 'targetType', 1, 80) &&
+        isOptionalBoundedString(data, 'targetId', 0, 128) &&
+        isOptionalBoundedString(data, 'details', 0, 2000) &&
+        isOptionalBoundedString(data, 'summary', 0, 500) &&
+        isOptionalBoundedString(data, 'createdAt', 1, 64);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. User Profiles (Strict RBAC — No self-escalation to platform 'admin')
+    match /users/{uid} {
+      allow read: if isAuthenticated() && (isOwner(uid) || isPlatformAdmin());
+
+      allow create: if isOwner(uid) &&
+        isValidUser(request.resource.data, uid) &&
+        request.resource.data.platformRole == 'user';
+
+      allow update: if isAuthenticated() &&
+        isValidUser(request.resource.data, uid) &&
+        request.resource.data.uid == resource.data.uid &&
+        isImmutableFieldUnchanged('createdAt') &&
+        (
+          (isOwner(uid) && request.resource.data.platformRole == resource.data.platformRole) ||
+          isPlatformAdmin()
+        );
+
+      allow delete: if false;
+    }
+
+    // 2. Businesses (Isolated per business; platform admin has no read access unless member)
+    match /businesses/{businessId} {
+      allow read: if isBusinessMember(businessId) ||
+        (isAuthenticated() && resource.data.ownerUid == request.auth.uid);
+
+      allow create: if isAuthenticated() &&
+        isValidBusiness(request.resource.data, businessId) &&
+        request.resource.data.ownerUid == request.auth.uid;
+
+      allow update: if isBusinessOwner(businessId) &&
+        isValidBusiness(request.resource.data, businessId) &&
+        request.resource.data.id == resource.data.id &&
+        request.resource.data.ownerUid == resource.data.ownerUid &&
+        isImmutableFieldUnchanged('createdAt');
+
+      allow delete: if false;
+    }
+
+    // 3. Business Memberships (Deterministic ID: {businessId}_{uid})
+    match /business_members/{memberId} {
+      allow read: if isAuthenticated() &&
+        (resource.data.uid == request.auth.uid || isBusinessMember(resource.data.businessId));
+
+      allow create: if isAuthenticated() &&
+        isValidBusinessMember(request.resource.data, memberId) &&
+        request.resource.data.addedByUid == request.auth.uid &&
+        (
+          (
+            request.resource.data.uid == request.auth.uid &&
+            request.resource.data.role == 'owner' &&
+            existsAfter(/databases/$(database)/documents/businesses/$(request.resource.data.businessId)) &&
+            getAfter(/databases/$(database)/documents/businesses/$(request.resource.data.businessId)).data.ownerUid == request.auth.uid
+          ) ||
+          (
+            isBusinessOwner(request.resource.data.businessId) &&
+            request.resource.data.role in ['owner', 'staff']
+          )
+        );
+
+      allow update: if isBusinessOwner(resource.data.businessId) &&
+        isValidBusinessMember(request.resource.data, memberId) &&
+        request.resource.data.businessId == resource.data.businessId &&
+        request.resource.data.uid == resource.data.uid &&
+        isImmutableFieldUnchanged('createdAt');
+
+      allow delete: if false;
+    }
+
+    // 4. Customers (Strictly isolated per business; derived balances only)
+    match /customers/{customerId} {
+      allow read: if isBusinessMember(resource.data.businessId);
+
+      allow create: if isBusinessMember(request.resource.data.businessId) &&
+        request.resource.data.createdByUid == request.auth.uid &&
+        isValidCustomer(request.resource.data, customerId);
+
+      allow update: if isBusinessMember(resource.data.businessId) &&
+        isValidCustomer(request.resource.data, customerId) &&
+        request.resource.data.businessId == resource.data.businessId &&
+        request.resource.data.createdByUid == resource.data.createdByUid &&
+        isImmutableFieldUnchanged('id') &&
+        isImmutableFieldUnchanged('createdAt');
+
+      allow delete: if false;
+    }
+
+    // 5. Credit Transactions (APPEND-ONLY — Never Updated or Deleted)
+    match /credit_transactions/{txId} {
+      allow read: if isBusinessMember(resource.data.businessId);
+
+      allow create: if isBusinessMember(request.resource.data.businessId) &&
+        request.resource.data.recordedByUid == request.auth.uid &&
+        isValidCreditTransaction(request.resource.data, txId);
+
+      allow update, delete: if false;
+    }
+
+    // 6. Payments (APPEND-ONLY — Never Updated or Deleted)
+    match /payments/{paymentId} {
+      allow read: if isBusinessMember(resource.data.businessId);
+
+      allow create: if isBusinessMember(request.resource.data.businessId) &&
+        request.resource.data.recordedByUid == request.auth.uid &&
+        isValidPayment(request.resource.data, paymentId);
+
+      allow update, delete: if false;
+    }
+
+    // 7. Reminders (APPEND-ONLY — Isolated per business)
+    match /reminders/{reminderId} {
+      allow read: if isBusinessMember(resource.data.businessId);
+
+      allow create: if isBusinessMember(request.resource.data.businessId) &&
+        request.resource.data.createdByUid == request.auth.uid &&
+        isValidReminder(request.resource.data, reminderId);
+
+      allow update, delete: if false;
+    }
+
+    // 8. Business Settings (Read by members, written only by owners)
+    match /settings/{businessId} {
+      allow read: if isBusinessMember(businessId);
+
+      allow create: if isBusinessOwner(businessId) &&
+        isValidSettings(request.resource.data, businessId);
+
+      allow update: if isBusinessOwner(businessId) &&
+        isValidSettings(request.resource.data, businessId) &&
+        isImmutableFieldUnchanged('createdAt');
+
+      allow delete: if false;
+    }
+
+    // 9. Platform Support Tickets (Creator read/create; Platform Admin read/update)
+    match /support_tickets/{ticketId} {
+      allow read: if isAuthenticated() &&
+        (resource.data.createdByUid == request.auth.uid || isPlatformAdmin());
+
+      allow create: if isAuthenticated() &&
+        request.resource.data.createdByUid == request.auth.uid &&
+        request.resource.data.status == 'open' &&
+        isValidSupportTicket(request.resource.data, ticketId);
+
+      allow update: if isPlatformAdmin() &&
+        isValidSupportTicket(request.resource.data, ticketId) &&
+        request.resource.data.createdByUid == resource.data.createdByUid &&
+        isImmutableFieldUnchanged('id') &&
+        isImmutableFieldUnchanged('createdAt');
+
+      allow delete: if false;
+    }
+
+    // 10. Audit Logs (APPEND-ONLY — Readable by Platform Admin or Business Owner)
+    match /audit_logs/{logId} {
+      allow read: if isPlatformAdmin() ||
+        (resource.data.businessId is string && isBusinessOwner(resource.data.businessId));
+
+      allow create: if isAuthenticated() &&
+        request.resource.data.actorUid == request.auth.uid &&
+        isValidAuditLog(request.resource.data, logId) &&
+        (
+          isPlatformAdmin() ||
+          (request.resource.data.businessId is string && isBusinessMember(request.resource.data.businessId))
+        );
+
+      allow update, delete: if false;
+    }
+
+    // Default Deny All Other Paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

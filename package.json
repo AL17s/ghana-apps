@@ -1,0 +1,38 @@
+{
+  "name": "ghana-apps-suite",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Mobile-first Progressive Web Applications for Ghana (Spark Free Plan, Integer Pesewas, Derived Ledgers)",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build:phase1": "npm run build --workspace=apps/15-creditbook-gh && npm run build --workspace=apps/01-marketmate-gh && npm run build --workspace=apps/16-susu-manager-ghana && npm run build --workspace=apps/20-event-contribute",
+    "test:unit": "vitest run",
+    "test:rules:15": "firebase emulators:exec --only firestore --project demo-creditbook-gh --config apps/15-creditbook-gh/firebase.json \"npx vitest run apps/15-creditbook-gh/tests/firestore.rules.test.ts\"",
+    "test:rules:01": "firebase emulators:exec --only firestore --project demo-marketmate-gh --config apps/01-marketmate-gh/firebase.json \"npx vitest run apps/01-marketmate-gh/tests/firestore.rules.test.ts\"",
+    "test:rules:16": "firebase emulators:exec --only firestore --project demo-susu-manager-gh --config apps/16-susu-manager-ghana/firebase.json \"npx vitest run apps/16-susu-manager-ghana/tests/firestore.rules.test.ts\"",
+    "test:rules:20": "firebase emulators:exec --only firestore --project demo-event-contribute --config apps/20-event-contribute/firebase.json \"npx vitest run apps/20-event-contribute/tests/firestore.rules.test.ts\""
+  },
+  "dependencies": {
+    "firebase": "^11.4.0",
+    "lucide-react": "^0.477.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "react-router-dom": "^7.2.0"
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^4.0.1",
+    "@types/node": "^22.13.5",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "firebase-tools": "^13.34.0",
+    "jsdom": "^26.0.0",
+    "typescript": "^5.7.3",
+    "vite": "^6.2.0",
+    "vite-plugin-pwa": "^0.21.1",
+    "vitest": "^3.0.7"
+  }
+}

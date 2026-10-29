@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/main.tsx","./src/types.ts","./src/data/seeddata.ts","./src/domain/ledger.ts","./src/services/creditbookservice.ts","./src/services/firebaseclient.ts","./src/services/reminderaiservice.ts","./vite.config.ts"],"version":"5.9.3"}
