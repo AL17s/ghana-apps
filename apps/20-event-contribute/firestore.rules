@@ -1,0 +1,968 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — EventContribute (App #20)
+// Ghanaian Funeral (Nsawa), Church Harvest, Wedding & Community Event Ledger
+// Strictly Separate Pledges (Promised) & Contributions (Received) in Integer Pesewas
+// ===============================================================
+//
+// This security rules file assumes the following data structures:
+//
+// Collection: users/{uid}
+// Document ID: Firebase Auth UID
+// Fields:
+//   - uid: string (required, immutable, == uid, 1..128 chars)
+//   - fullName: string (required, 1..120 chars)
+//   - email: string (required, valid email format, 3..254 chars)
+//   - platformRole: 'user' | 'admin' (required; self-create forced to 'user', immutable for non-admin)
+//   - activeEventId: string | null (optional/nullable, 0..128 chars)
+//   - createdAt: timestamp | string (required, immutable, ISO-8601 string 10..64 chars or timestamp)
+//   - updatedAt: timestamp | string (optional, ISO-8601 string 10..64 chars or timestamp)
+//
+// Collection: events/{eventId}
+// Document ID: eventId
+// Fields:
+//   - id: string (required, immutable, == eventId, 1..128 chars)
+//   - ownerUid: string (required, immutable, == request.auth.uid on create, 1..128 chars)
+//   - title: string (required, 1..160 chars)
+//   - eventCategory: 'FUNERAL_THANKSGIVING' | 'CHURCH_HARVEST' | 'WEDDING_DOWRY' | 'OLD_STUDENTS_REUNION' | 'COMMUNITY_DEVELOPMENT' (required)
+//   - location: string (required, 1..200 chars)
+//   - eventDate: string (required, YYYY-MM-DD)
+//   - honoreeOrTheme: string (required, 1..200 chars)
+//   - defaultExpectedPerMemberPesewas: int (required, >= 0, integer pesewas)
+//   - targetBudgetPesewas: int (required, >= 0, integer pesewas)
+//   - status: 'active' | 'concluded' | 'archived' (required)
+//   - createdAt: timestamp | string (required, immutable)
+//   - updatedAt: timestamp | string (optional)
+//
+// Collection: event_members/{memberDocId}
+// Document ID: {eventId}_{uid} when uid != null; {eventId}_{rosterKey} when uid == null
+// Fields:
+//   - id: string (required, immutable, == memberDocId, 3..260 chars)
+//   - eventId: string (required, immutable, 1..128 chars)
+//   - uid: string | null (required, immutable; 1..128 chars when string, null for offline member)
+//   - fullName: string (required, 1..120 chars)
+//   - phone: string (optional/empty, 0..30 chars)
+//   - memberEmail: string (optional/empty, 0..254 chars, valid email if non-empty)
+//   - familyOrGroupBranch: string (optional/empty, 0..120 chars)
+//   - role: 'owner' | 'treasurer' | 'organiser' | 'viewer' (required; MUST be 'viewer' when uid == null)
+//   - expectedContributionPesewas: int (required, >= 0)
+//   - active: bool (required)
+//   - addedByUid: string (required, 1..128 chars)
+//   - createdAt: timestamp | string (required, immutable)
+//   - updatedAt: timestamp | string (optional)
+//
+// Collection: organisers/{organiserId}
+// Document ID: {eventId}_{uid}
+// Fields:
+//   - id: string (required, immutable, == organiserId == eventId + '_' + uid, 3..260 chars)
+//   - eventId: string (required, immutable, 1..128 chars)
+//   - uid: string (required, immutable, 1..128 chars)
+//   - fullName: string (required, 1..120 chars)
+//   - committeeRole: string (required, 1..120 chars)
+//   - role: 'owner' | 'treasurer' | 'organiser' (required)
+//   - active: bool (required)
+//   - assignedByUid: string (required, 1..128 chars)
+//   - createdAt: timestamp | string (required, immutable)
+//   - updatedAt: timestamp | string (optional)
+//
+// Collection: pledges/{pledgeId} (APPEND-ONLY — Promised Commitments ONLY)
+// Document ID: pledgeId
+// Fields:
+//   - id: string (required, == pledgeId, 1..128 chars)
+//   - eventId: string (required, 1..128 chars)
+//   - memberId: string | null (optional/nullable, 1..260 chars when string)
+//   - contributorName: string (required, 1..120 chars)
+//   - contributorPhone: string (optional/empty, 0..30 chars)
+//   - entryType: 'PLEDGE' | 'PLEDGE_REVERSAL' (required)
+//   - amountPesewas: int (required, > 0)
+//   - dueDate: string (required, YYYY-MM-DD)
+//   - note: string (optional/empty, 0..500 chars)
+//   - reversesEntryId: string | null (null for PLEDGE; non-empty 1..128 for PLEDGE_REVERSAL)
+//   - reversalReason: string | null (null for PLEDGE; non-empty 1..500 for PLEDGE_REVERSAL)
+//   - recordedByUid: string (required, == request.auth.uid, 1..128 chars)
+//   - recordedByName: string (required, 1..120 chars)
+//   - businessDate: string (required, YYYY-MM-DD)
+//   - createdAt: timestamp | string (required)
+//
+// Collection: contributions/{contributionId} (APPEND-ONLY — Actual Received Money ONLY)
+// Document ID: contributionId
+// Fields:
+//   - id: string (required, == contributionId, 1..128 chars)
+//   - eventId: string (required, 1..128 chars)
+//   - memberId: string | null (optional/nullable, 1..260 chars when string)
+//   - contributorName: string (required, 1..120 chars)
+//   - contributorPhone: string (optional/empty, 0..30 chars)
+//   - linkedPledgeId: string | null (optional/nullable, 1..128 chars when string)
+//   - entryType: 'CONTRIBUTION' | 'CONTRIBUTION_REVERSAL' (required)
+//   - amountPesewas: int (required, > 0)
+//   - paymentId: string (required, 1..128 chars)
+//   - channel: 'MOMO' | 'CASH_TABLE' | 'BANK_TRANSFER' (required)
+//   - receiptNumber: string (required, 1..80 chars)
+//   - acknowledgementNote: string (optional/empty, 0..500 chars)
+//   - reversesEntryId: string | null (null for CONTRIBUTION; non-empty 1..128 for CONTRIBUTION_REVERSAL)
+//   - reversalReason: string | null (null for CONTRIBUTION; non-empty 1..500 for CONTRIBUTION_REVERSAL)
+//   - recordedByUid: string (required, == request.auth.uid, 1..128 chars)
+//   - recordedByName: string (required, 1..120 chars)
+//   - businessDate: string (required, YYYY-MM-DD)
+//   - createdAt: timestamp | string (required)
+//
+// Collection: payments/{paymentId} (APPEND-ONLY)
+// Document ID: paymentId
+// Fields:
+//   - id: string (required, == paymentId, 1..128 chars)
+//   - eventId: string (required, 1..128 chars)
+//   - direction: 'INBOUND' | 'OUTBOUND' | 'REVERSAL' (required)
+//   - linkedRecordId: string (required, 1..128 chars)
+//   - partyName: string (required, 1..120 chars)
+//   - amountPesewas: int (required, > 0)
+//   - channel: 'MOMO' | 'CASH_TABLE' | 'BANK_TRANSFER' (required)
+//   - referenceCode: string (optional/empty, 0..150 chars)
+//   - recordedByUid: string (required, == request.auth.uid, 1..128 chars)
+//   - recordedByName: string (required, 1..120 chars)
+//   - businessDate: string (required, YYYY-MM-DD)
+//   - createdAt: timestamp | string (required)
+//
+// Collection: expenses/{expenseId} (APPEND-ONLY)
+// Document ID: expenseId
+// Fields:
+//   - id: string (required, == expenseId, 1..128 chars)
+//   - eventId: string (required, 1..128 chars)
+//   - category: string (required, 1..100 chars)
+//   - vendorName: string (required, 1..140 chars)
+//   - entryType: 'EXPENSE' | 'EXPENSE_REVERSAL' (required)
+//   - amountPesewas: int (required, > 0)
+//   - channel: 'MOMO' | 'CASH_TABLE' | 'BANK_TRANSFER' (required)
+//   - receiptRef: string (optional/empty, 0..150 chars)
+//   - reversesEntryId: string | null (null for EXPENSE; non-empty 1..128 for EXPENSE_REVERSAL)
+//   - reversalReason: string | null (null for EXPENSE; non-empty 1..500 for EXPENSE_REVERSAL)
+//   - recordedByUid: string (required, == request.auth.uid, 1..128 chars)
+//   - recordedByName: string (required, 1..120 chars)
+//   - businessDate: string (required, YYYY-MM-DD)
+//   - createdAt: timestamp | string (required)
+//
+// Collection: announcements/{announcementId}
+// Document ID: announcementId
+// Fields:
+//   - id: string (required, immutable, == announcementId, 1..128 chars)
+//   - eventId: string (required, immutable, 1..128 chars)
+//   - title: string (required, 1..160 chars)
+//   - body: string (required, 1..3000 chars)
+//   - audience: 'ALL_MEMBERS' | 'COMMITTEE_ONLY' (required)
+//   - pinned: bool (required)
+//   - postedByUid: string (required, immutable, == request.auth.uid on create, 1..128 chars)
+//   - postedByName: string (required, 1..120 chars)
+//   - createdAt: timestamp | string (required, immutable)
+//   - updatedAt: timestamp | string (optional)
+//
+// Collection: reports/{reportId} (APPEND-ONLY Published Reconciliation Snapshots)
+// Document ID: reportId
+// Fields:
+//   - id: string (required, == reportId, 1..128 chars)
+//   - eventId: string (required, 1..128 chars)
+//   - reportTitle: string (required, 1..160 chars)
+//   - asOfDate: string (required, YYYY-MM-DD)
+//   - expectedTotalPesewas: int (required, >= 0)
+//   - pledgedNetPesewas: int (required, >= 0)
+//   - receivedNetPesewas: int (required, >= 0)
+//   - outstandingTotalPesewas: int (required, >= 0)
+//   - expensesNetPesewas: int (required, >= 0)
+//   - remainingBalancePesewas: int (required, == receivedNetPesewas - expensesNetPesewas)
+//   - publishedByUid: string (required, == request.auth.uid, 1..128 chars)
+//   - publishedByName: string (required, 1..120 chars)
+//   - createdAt: timestamp | string (required)
+//
+// Collection: settings/{eventId}
+// Document ID: eventId
+// Fields:
+//   - eventId: string (required, immutable, == eventId, 1..128 chars)
+//   - aiWordingEnabled: bool (required)
+//   - showDonorAmountsToViewers: bool (required)
+//   - defaultAcknowledgementPrefix: string (required, 0..200 chars)
+//   - updatedByUid: string (required, == request.auth.uid, 1..128 chars)
+//   - updatedAt: timestamp | string (required)
+//   - createdAt: timestamp | string (optional, immutable)
+//
+// Collection: audit_logs/{logId} (APPEND-ONLY)
+// Document ID: logId
+// Fields:
+//   - id: string (required, == logId, 1..128 chars)
+//   - actorUid: string (required, == request.auth.uid, 1..128 chars)
+//   - actorName: string (required, 1..120 chars)
+//   - eventId: string | null (nullable, 1..128 chars when string)
+//   - action: string (required, 1..120 chars)
+//   - targetId: string (required, 0..128 chars)
+//   - details: string (required, 0..2000 chars)
+//   - createdAt: timestamp | string (required)
+//
+// Collection: support_tickets/{ticketId}
+// Document ID: ticketId
+// Fields:
+//   - id: string (required, immutable, == ticketId, 1..128 chars)
+//   - createdByUid: string (required, immutable, == request.auth.uid on create, 1..128 chars)
+//   - eventTitle: string (required, immutable, 1..160 chars)
+//   - subject: string (required, immutable, 1..200 chars)
+//   - message: string (required, immutable, 1..4000 chars)
+//   - status: 'open' | 'in_review' | 'resolved' (required; 'open' on create)
+//   - resolutionNote: string | null (optional/nullable, 0..2000 chars)
+//   - createdAt: timestamp | string (required, immutable)
+//   - updatedAt: timestamp | string (optional)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == resource.data.uid;
+    }
+
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isBoundedString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOptionalBoundedString(data, field, minLen, maxLen) {
+      return !(field in data) ||
+        data[field] == null ||
+        isBoundedString(data[field], minLen, maxLen);
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() >= 3 &&
+        email.size() <= 254 &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isOptionalEmail(data, field) {
+      return !(field in data) ||
+        data[field] == null ||
+        data[field] == '' ||
+        isValidEmail(data[field]);
+    }
+
+    function isValidDateYMD(dateStr) {
+      return dateStr is string &&
+        dateStr.size() == 10 &&
+        dateStr.matches("^\\d{4}-\\d{2}-\\d{2}$");
+    }
+
+    function isValidTimeValue(val) {
+      return val is timestamp ||
+        (val is string && val.size() >= 10 && val.size() <= 64 && val.matches("^\\d{4}-\\d{2}-\\d{2}.*$"));
+    }
+
+    function isOptionalTimeValue(data, field) {
+      return !(field in data) ||
+        data[field] == null ||
+        isValidTimeValue(data[field]);
+    }
+
+    // Integer pesewas > 0 and bounded against overflow (max GHS 1,000,000,000.00)
+    function isPositivePesewas(val) {
+      return val is int && val > 0 && val <= 100000000000;
+    }
+
+    // Integer pesewas >= 0 and bounded against overflow (max GHS 1,000,000,000.00)
+    function isNonNegativePesewas(val) {
+      return val is int && val >= 0 && val <= 100000000000;
+    }
+
+    function isValidPaymentChannel(val) {
+      return val in ['MOMO', 'CASH_TABLE', 'BANK_TRANSFER'];
+    }
+
+    // Platform Admin check (strictly isolated from private event ledgers unless an active event member)
+    function isPlatformAdmin() {
+      return isAuthenticated() && (
+        request.auth.token.get('platformRole', '') == 'admin' ||
+        request.auth.token.get('admin', false) == true ||
+        (
+          exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.platformRole == 'admin'
+        )
+      );
+    }
+
+    // Event Membership & Role Helpers (Deterministic ID: {eventId}_{uid})
+    function eventDoc(eventId) {
+      return /databases/$(database)/documents/events/$(eventId);
+    }
+
+    function memberDoc(eventId) {
+      return /databases/$(database)/documents/event_members/$(eventId + '_' + request.auth.uid);
+    }
+
+    function isEventMember(eventId) {
+      let mDoc = memberDoc(eventId);
+      return isAuthenticated() &&
+        isBoundedString(eventId, 1, 128) &&
+        exists(mDoc) &&
+        get(mDoc).data.active == true &&
+        get(mDoc).data.eventId == eventId &&
+        get(mDoc).data.uid == request.auth.uid;
+    }
+
+    function isEventOwner(eventId) {
+      return isEventMember(eventId) &&
+        get(memberDoc(eventId)).data.role == 'owner';
+    }
+
+    function isFinanceOfficer(eventId) {
+      return isEventMember(eventId) &&
+        get(memberDoc(eventId)).data.role in ['owner', 'treasurer'];
+    }
+
+    function isCommitteeOfficer(eventId) {
+      return isEventMember(eventId) &&
+        get(memberDoc(eventId)).data.role in ['owner', 'treasurer', 'organiser'];
+    }
+
+    // Supports atomic writeBatch creation of events/{eventId} + event_members/{eventId}_{uid} + organisers/{eventId}_{uid} + settings/{eventId} + audit_logs/{logId}
+    function isInitialEventOwnerBootstrap(eventId) {
+      let eDoc = eventDoc(eventId);
+      let mDoc = memberDoc(eventId);
+      return isAuthenticated() &&
+        isBoundedString(eventId, 1, 128) &&
+        !exists(mDoc) &&
+        existsAfter(eDoc) &&
+        getAfter(eDoc).data.ownerUid == request.auth.uid &&
+        existsAfter(mDoc) &&
+        getAfter(mDoc).data.eventId == eventId &&
+        getAfter(mDoc).data.uid == request.auth.uid &&
+        getAfter(mDoc).data.role == 'owner' &&
+        getAfter(mDoc).data.active == true;
+    }
+
+    // ===============================================================
+    // Domain Validators (Applied on BOTH create and update)
+    // ===============================================================
+
+    function isValidUser(data, uid) {
+      return hasOnlyAllowedFields(data, [
+          'uid', 'fullName', 'email', 'platformRole', 'activeEventId', 'createdAt', 'updatedAt'
+        ]) &&
+        hasRequiredFields(data, ['uid', 'fullName', 'email', 'platformRole', 'createdAt']) &&
+        data.uid == uid &&
+        isBoundedString(data.uid, 1, 128) &&
+        isBoundedString(data.fullName, 1, 120) &&
+        isValidEmail(data.email) &&
+        data.platformRole in ['user', 'admin'] &&
+        isOptionalBoundedString(data, 'activeEventId', 0, 128) &&
+        isValidTimeValue(data.createdAt) &&
+        isOptionalTimeValue(data, 'updatedAt');
+    }
+
+    function isValidEvent(data, eventId) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'ownerUid', 'title', 'eventCategory', 'location', 'eventDate',
+          'honoreeOrTheme', 'defaultExpectedPerMemberPesewas', 'targetBudgetPesewas',
+          'status', 'createdAt', 'updatedAt'
+        ]) &&
+        hasRequiredFields(data, [
+          'id', 'ownerUid', 'title', 'eventCategory', 'location', 'eventDate',
+          'honoreeOrTheme', 'defaultExpectedPerMemberPesewas', 'targetBudgetPesewas',
+          'status', 'createdAt'
+        ]) &&
+        data.id == eventId &&
+        isBoundedString(data.id, 1, 128) &&
+        isBoundedString(data.ownerUid, 1, 128) &&
+        isBoundedString(data.title, 1, 160) &&
+        data.eventCategory in [
+          'FUNERAL_THANKSGIVING',
+          'CHURCH_HARVEST',
+          'WEDDING_DOWRY',
+          'OLD_STUDENTS_REUNION',
+          'COMMUNITY_DEVELOPMENT'
+        ] &&
+        isBoundedString(data.location, 1, 200) &&
+        isValidDateYMD(data.eventDate) &&
+        isBoundedString(data.honoreeOrTheme, 1, 200) &&
+        isNonNegativePesewas(data.defaultExpectedPerMemberPesewas) &&
+        isNonNegativePesewas(data.targetBudgetPesewas) &&
+        data.status in ['active', 'concluded', 'archived'] &&
+        isValidTimeValue(data.createdAt) &&
+        isOptionalTimeValue(data, 'updatedAt');
+    }
+
+    function isValidEventMember(data, memberDocId) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'eventId', 'uid', 'fullName', 'phone', 'memberEmail',
+          'familyOrGroupBranch', 'role', 'expectedContributionPesewas',
+          'active', 'addedByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        hasRequiredFields(data, [
+          'id', 'eventId', 'uid', 'fullName', 'role',
+          'expectedContributionPesewas', 'active', 'addedByUid', 'createdAt'
+        ]) &&
+        data.id == memberDocId &&
+        isBoundedString(data.id, 3, 260) &&
+        isBoundedString(data.eventId, 1, 128) &&
+        isBoundedString(data.fullName, 1, 120) &&
+        isOptionalBoundedString(data, 'phone', 0, 30) &&
+        isOptionalBoundedString(data, 'memberEmail', 0, 254) &&
+        isOptionalEmail(data, 'memberEmail') &&
+        isOptionalBoundedString(data, 'familyOrGroupBranch', 0, 120) &&
+        data.role in ['owner', 'treasurer', 'organiser', 'viewer'] &&
+        isNonNegativePesewas(data.expectedContributionPesewas) &&
+        data.active is bool &&
+        isBoundedString(data.addedByUid, 1, 128) &&
+        isValidTimeValue(data.createdAt) &&
+        isOptionalTimeValue(data, 'updatedAt') &&
+        (
+          (
+            data.uid != null &&
+            isBoundedString(data.uid, 1, 128) &&
+            memberDocId == data.eventId + '_' + data.uid
+          ) ||
+          (
+            data.uid == null &&
+            data.role == 'viewer' &&
+            memberDocId.size() > data.eventId.size() + 1 &&
+            memberDocId[0:data.eventId.size() + 1] == data.eventId + '_'
+          )
+        );
+    }
+
+    function isValidOrganiser(data, organiserId) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'eventId', 'uid', 'fullName', 'committeeRole',
+          'role', 'active', 'assignedByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        hasRequiredFields(data, [
+          'id', 'eventId', 'uid', 'fullName', 'committeeRole',
+          'role', 'active', 'assignedByUid', 'createdAt'
+        ]) &&
+        data.id == organiserId &&
+        isBoundedString(data.id, 3, 260) &&
+        isBoundedString(data.eventId, 1, 128) &&
+        isBoundedString(data.uid, 1, 128) &&
+        organiserId == data.eventId + '_' + data.uid &&
+        isBoundedString(data.fullName, 1, 120) &&
+        isBoundedString(data.committeeRole, 1, 120) &&
+        data.role in ['owner', 'treasurer', 'organiser'] &&
+        data.active is bool &&
+        isBoundedString(data.assignedByUid, 1, 128) &&
+        isValidTimeValue(data.createdAt) &&
+        isOptionalTimeValue(data, 'updatedAt');
+    }
+
+    function isValidPledge(data, pledgeId) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'eventId', 'memberId', 'contributorName', 'contributorPhone',
+          'entryType', 'amountPesewas', 'dueDate', 'note',
+          'reversesEntryId', 'reversalReason', 'recordedByUid', 'recordedByName',
+          'businessDate', 'createdAt'
+        ]) &&
+        hasRequiredFields(data, [
+          'id', 'eventId', 'contributorName', 'entryType', 'amountPesewas',
+          'dueDate', 'reversesEntryId', 'reversalReason', 'recordedByUid',
+          'recordedByName', 'businessDate', 'createdAt'
+        ]) &&
+        data.id == pledgeId &&
+        isBoundedString(data.id, 1, 128) &&
+        isBoundedString(data.eventId, 1, 128) &&
+        isOptionalBoundedString(data, 'memberId', 1, 260) &&
+        isBoundedString(data.contributorName, 1, 120) &&
+        isOptionalBoundedString(data, 'contributorPhone', 0, 30) &&
+        data.entryType in ['PLEDGE', 'PLEDGE_REVERSAL'] &&
+        isPositivePesewas(data.amountPesewas) &&
+        isValidDateYMD(data.dueDate) &&
+        isOptionalBoundedString(data, 'note', 0, 500) &&
+        isBoundedString(data.recordedByUid, 1, 128) &&
+        isBoundedString(data.recordedByName, 1, 120) &&
+        isValidDateYMD(data.businessDate) &&
+        isValidTimeValue(data.createdAt) &&
+        (
+          (
+            data.entryType == 'PLEDGE' &&
+            data.reversesEntryId == null &&
+            data.reversalReason == null
+          ) ||
+          (
+            data.entryType == 'PLEDGE_REVERSAL' &&
+            isBoundedString(data.reversesEntryId, 1, 128) &&
+            isBoundedString(data.reversalReason, 1, 500)
+          )
+        );
+    }
+
+    function isValidContribution(data, contributionId) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'eventId', 'memberId', 'contributorName', 'contributorPhone',
+          'linkedPledgeId', 'entryType', 'amountPesewas', 'paymentId', 'channel',
+          'receiptNumber', 'acknowledgementNote', 'reversesEntryId', 'reversalReason',
+          'recordedByUid', 'recordedByName', 'businessDate', 'createdAt'
+        ]) &&
+        hasRequiredFields(data, [
+          'id', 'eventId', 'contributorName', 'entryType', 'amountPesewas',
+          'paymentId', 'channel', 'receiptNumber', 'reversesEntryId',
+          'reversalReason', 'recordedByUid', 'recordedByName',
+          'businessDate', 'createdAt'
+        ]) &&
+        data.id == contributionId &&
+        isBoundedString(data.id, 1, 128) &&
+        isBoundedString(data.eventId, 1, 128) &&
+        isOptionalBoundedString(data, 'memberId', 1, 260) &&
+        isBoundedString(data.contributorName, 1, 120) &&
+        isOptionalBoundedString(data, 'contributorPhone', 0, 30) &&
+        isOptionalBoundedString(data, 'linkedPledgeId', 1, 128) &&
+        data.entryType in ['CONTRIBUTION', 'CONTRIBUTION_REVERSAL'] &&
+        isPositivePesewas(data.amountPesewas) &&
+        isBoundedString(data.paymentId, 1, 128) &&
+        isValidPaymentChannel(data.channel) &&
+        isBoundedString(data.receiptNumber, 1, 80) &&
+        isOptionalBoundedString(data, 'acknowledgementNote', 0, 500) &&
+        isBoundedString(data.recordedByUid, 1, 128) &&
+        isBoundedString(data.recordedByName, 1, 120) &&
+        isValidDateYMD(data.businessDate) &&
+        isValidTimeValue(data.createdAt) &&
+        (
+          (
+            data.entryType == 'CONTRIBUTION' &&
+            data.reversesEntryId == null &&
+            data.reversalReason == null
+          ) ||
+          (
+            data.entryType == 'CONTRIBUTION_REVERSAL' &&
+            isBoundedString(data.reversesEntryId, 1, 128) &&
+            isBoundedString(data.reversalReason, 1, 500)
+          )
+        );
+    }
+
+    function isValidPayment(data, paymentId) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'eventId', 'direction', 'linkedRecordId', 'partyName',
+          'amountPesewas', 'channel', 'referenceCode', 'recordedByUid',
+          'recordedByName', 'businessDate', 'createdAt'
+        ]) &&
+        hasRequiredFields(data, [
+          'id', 'eventId', 'direction', 'linkedRecordId', 'partyName',
+          'amountPesewas', 'channel', 'recordedByUid', 'recordedByName',
+          'businessDate', 'createdAt'
+        ]) &&
+        data.id == paymentId &&
+        isBoundedString(data.id, 1, 128) &&
+        isBoundedString(data.eventId, 1, 128) &&
+        data.direction in ['INBOUND', 'OUTBOUND', 'REVERSAL'] &&
+        isBoundedString(data.linkedRecordId, 1, 128) &&
+        isBoundedString(data.partyName, 1, 120) &&
+        isPositivePesewas(data.amountPesewas) &&
+        isValidPaymentChannel(data.channel) &&
+        isOptionalBoundedString(data, 'referenceCode', 0, 150) &&
+        isBoundedString(data.recordedByUid, 1, 128) &&
+        isBoundedString(data.recordedByName, 1, 120) &&
+        isValidDateYMD(data.businessDate) &&
+        isValidTimeValue(data.createdAt);
+    }
+
+    function isValidExpense(data, expenseId) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'eventId', 'category', 'vendorName', 'entryType',
+          'amountPesewas', 'channel', 'receiptRef', 'reversesEntryId',
+          'reversalReason', 'recordedByUid', 'recordedByName',
+          'businessDate', 'createdAt'
+        ]) &&
+        hasRequiredFields(data, [
+          'id', 'eventId', 'category', 'vendorName', 'entryType',
+          'amountPesewas', 'channel', 'reversesEntryId', 'reversalReason',
+          'recordedByUid', 'recordedByName', 'businessDate', 'createdAt'
+        ]) &&
+        data.id == expenseId &&
+        isBoundedString(data.id, 1, 128) &&
+        isBoundedString(data.eventId, 1, 128) &&
+        isBoundedString(data.category, 1, 100) &&
+        isBoundedString(data.vendorName, 1, 140) &&
+        data.entryType in ['EXPENSE', 'EXPENSE_REVERSAL'] &&
+        isPositivePesewas(data.amountPesewas) &&
+        isValidPaymentChannel(data.channel) &&
+        isOptionalBoundedString(data, 'receiptRef', 0, 150) &&
+        isBoundedString(data.recordedByUid, 1, 128) &&
+        isBoundedString(data.recordedByName, 1, 120) &&
+        isValidDateYMD(data.businessDate) &&
+        isValidTimeValue(data.createdAt) &&
+        (
+          (
+            data.entryType == 'EXPENSE' &&
+            data.reversesEntryId == null &&
+            data.reversalReason == null
+          ) ||
+          (
+            data.entryType == 'EXPENSE_REVERSAL' &&
+            isBoundedString(data.reversesEntryId, 1, 128) &&
+            isBoundedString(data.reversalReason, 1, 500)
+          )
+        );
+    }
+
+    function isValidAnnouncement(data, announcementId) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'eventId', 'title', 'body', 'audience', 'pinned',
+          'postedByUid', 'postedByName', 'createdAt', 'updatedAt'
+        ]) &&
+        hasRequiredFields(data, [
+          'id', 'eventId', 'title', 'body', 'audience', 'pinned',
+          'postedByUid', 'postedByName', 'createdAt'
+        ]) &&
+        data.id == announcementId &&
+        isBoundedString(data.id, 1, 128) &&
+        isBoundedString(data.eventId, 1, 128) &&
+        isBoundedString(data.title, 1, 160) &&
+        isBoundedString(data.body, 1, 3000) &&
+        data.audience in ['ALL_MEMBERS', 'COMMITTEE_ONLY'] &&
+        data.pinned is bool &&
+        isBoundedString(data.postedByUid, 1, 128) &&
+        isBoundedString(data.postedByName, 1, 120) &&
+        isValidTimeValue(data.createdAt) &&
+        isOptionalTimeValue(data, 'updatedAt');
+    }
+
+    function isValidReport(data, reportId) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'eventId', 'reportTitle', 'asOfDate',
+          'expectedTotalPesewas', 'pledgedNetPesewas', 'receivedNetPesewas',
+          'outstandingTotalPesewas', 'expensesNetPesewas', 'remainingBalancePesewas',
+          'publishedByUid', 'publishedByName', 'createdAt'
+        ]) &&
+        hasRequiredFields(data, [
+          'id', 'eventId', 'reportTitle', 'asOfDate',
+          'expectedTotalPesewas', 'pledgedNetPesewas', 'receivedNetPesewas',
+          'outstandingTotalPesewas', 'expensesNetPesewas', 'remainingBalancePesewas',
+          'publishedByUid', 'publishedByName', 'createdAt'
+        ]) &&
+        data.id == reportId &&
+        isBoundedString(data.id, 1, 128) &&
+        isBoundedString(data.eventId, 1, 128) &&
+        isBoundedString(data.reportTitle, 1, 160) &&
+        isValidDateYMD(data.asOfDate) &&
+        isNonNegativePesewas(data.expectedTotalPesewas) &&
+        isNonNegativePesewas(data.pledgedNetPesewas) &&
+        isNonNegativePesewas(data.receivedNetPesewas) &&
+        isNonNegativePesewas(data.outstandingTotalPesewas) &&
+        isNonNegativePesewas(data.expensesNetPesewas) &&
+        data.remainingBalancePesewas is int &&
+        data.remainingBalancePesewas >= -100000000000 &&
+        data.remainingBalancePesewas <= 100000000000 &&
+        data.remainingBalancePesewas == data.receivedNetPesewas - data.expensesNetPesewas &&
+        isBoundedString(data.publishedByUid, 1, 128) &&
+        isBoundedString(data.publishedByName, 1, 120) &&
+        isValidTimeValue(data.createdAt);
+    }
+
+    function isValidSettings(data, eventId) {
+      return hasOnlyAllowedFields(data, [
+          'eventId', 'aiWordingEnabled', 'showDonorAmountsToViewers',
+          'defaultAcknowledgementPrefix', 'updatedByUid', 'updatedAt', 'createdAt'
+        ]) &&
+        hasRequiredFields(data, [
+          'eventId', 'aiWordingEnabled', 'showDonorAmountsToViewers',
+          'defaultAcknowledgementPrefix', 'updatedByUid', 'updatedAt'
+        ]) &&
+        data.eventId == eventId &&
+        isBoundedString(data.eventId, 1, 128) &&
+        data.aiWordingEnabled is bool &&
+        data.showDonorAmountsToViewers is bool &&
+        isBoundedString(data.defaultAcknowledgementPrefix, 0, 200) &&
+        isBoundedString(data.updatedByUid, 1, 128) &&
+        isValidTimeValue(data.updatedAt) &&
+        isOptionalTimeValue(data, 'createdAt');
+    }
+
+    function isValidAuditLog(data, logId) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'actorUid', 'actorName', 'eventId',
+          'action', 'targetId', 'details', 'createdAt'
+        ]) &&
+        hasRequiredFields(data, [
+          'id', 'actorUid', 'actorName', 'eventId',
+          'action', 'targetId', 'details', 'createdAt'
+        ]) &&
+        data.id == logId &&
+        isBoundedString(data.id, 1, 128) &&
+        isBoundedString(data.actorUid, 1, 128) &&
+        isBoundedString(data.actorName, 1, 120) &&
+        (data.eventId == null || isBoundedString(data.eventId, 1, 128)) &&
+        isBoundedString(data.action, 1, 120) &&
+        isBoundedString(data.targetId, 0, 128) &&
+        isBoundedString(data.details, 0, 2000) &&
+        isValidTimeValue(data.createdAt);
+    }
+
+    function isValidSupportTicket(data, ticketId) {
+      return hasOnlyAllowedFields(data, [
+          'id', 'createdByUid', 'eventTitle', 'subject', 'message',
+          'status', 'resolutionNote', 'createdAt', 'updatedAt'
+        ]) &&
+        hasRequiredFields(data, [
+          'id', 'createdByUid', 'eventTitle', 'subject', 'message', 'status', 'createdAt'
+        ]) &&
+        data.id == ticketId &&
+        isBoundedString(data.id, 1, 128) &&
+        isBoundedString(data.createdByUid, 1, 128) &&
+        isBoundedString(data.eventTitle, 1, 160) &&
+        isBoundedString(data.subject, 1, 200) &&
+        isBoundedString(data.message, 1, 4000) &&
+        data.status in ['open', 'in_review', 'resolved'] &&
+        isOptionalBoundedString(data, 'resolutionNote', 0, 2000) &&
+        isValidTimeValue(data.createdAt) &&
+        isOptionalTimeValue(data, 'updatedAt');
+    }
+
+    // ===============================================================
+    // Collection Match Rules
+    // ===============================================================
+
+    // 1. User Profiles — PII protected; self-promotion to 'admin' strictly blocked
+    match /users/{uid} {
+      allow read: if isOwner(uid) || isPlatformAdmin();
+
+      allow create: if isAuthenticated() &&
+        isValidUser(request.resource.data, uid) &&
+        (
+          (isOwner(uid) && uidUnchanged() && request.resource.data.platformRole == 'user') ||
+          isPlatformAdmin()
+        );
+
+      allow update: if isAuthenticated() &&
+        isValidUser(request.resource.data, uid) &&
+        uidNotModified() &&
+        areImmutableFieldsUnchanged(['uid', 'createdAt']) &&
+        (
+          (isOwner(uid) && request.resource.data.platformRole == resource.data.platformRole) ||
+          isPlatformAdmin()
+        );
+
+      allow delete: if false;
+    }
+
+    // 2. Events — Isolated per event; platform admin blocked unless an active event member
+    match /events/{eventId} {
+      allow read: if isEventMember(eventId) ||
+        (isAuthenticated() && resource.data.ownerUid == request.auth.uid);
+
+      allow create: if isAuthenticated() &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        isValidEvent(request.resource.data, eventId);
+
+      allow update: if isEventOwner(eventId) &&
+        isValidEvent(request.resource.data, eventId) &&
+        areImmutableFieldsUnchanged(['id', 'ownerUid', 'createdAt']);
+
+      allow delete: if false;
+    }
+
+    // 3. Event Members — Deterministic ID {eventId}_{uid} for app users; {eventId}_{rosterKey} (viewer) for offline members
+    match /event_members/{memberDocId} {
+      allow read: if isAuthenticated() &&
+        (
+          (resource.data.uid is string && resource.data.uid == request.auth.uid) ||
+          isEventMember(resource.data.eventId)
+        );
+
+      allow create: if isAuthenticated() &&
+        isValidEventMember(request.resource.data, memberDocId) &&
+        request.resource.data.addedByUid == request.auth.uid &&
+        (
+          isInitialEventOwnerBootstrap(request.resource.data.eventId) ||
+          isEventOwner(request.resource.data.eventId) ||
+          (
+            isCommitteeOfficer(request.resource.data.eventId) &&
+            request.resource.data.role == 'viewer'
+          )
+        );
+
+      allow update: if isEventOwner(resource.data.eventId) &&
+        isValidEventMember(request.resource.data, memberDocId) &&
+        areImmutableFieldsUnchanged(['id', 'eventId', 'uid', 'createdAt']);
+
+      allow delete: if false;
+    }
+
+    // 4. Event Organisers — Committee assignments managed exclusively by event owner
+    match /organisers/{organiserId} {
+      allow read: if isAuthenticated() &&
+        (
+          isEventMember(resource.data.eventId) ||
+          resource.data.uid == request.auth.uid
+        );
+
+      allow create: if isAuthenticated() &&
+        isValidOrganiser(request.resource.data, organiserId) &&
+        request.resource.data.assignedByUid == request.auth.uid &&
+        (
+          isEventOwner(request.resource.data.eventId) ||
+          isInitialEventOwnerBootstrap(request.resource.data.eventId)
+        );
+
+      allow update: if isEventOwner(resource.data.eventId) &&
+        isValidOrganiser(request.resource.data, organiserId) &&
+        areImmutableFieldsUnchanged(['id', 'eventId', 'uid', 'createdAt']);
+
+      allow delete: if false;
+    }
+
+    // 5. Pledges Ledger — APPEND-ONLY Promised Commitments; Committee Officers (owner, treasurer, organiser) may record
+    match /pledges/{pledgeId} {
+      allow read: if isEventMember(resource.data.eventId);
+
+      allow create: if isCommitteeOfficer(request.resource.data.eventId) &&
+        request.resource.data.recordedByUid == request.auth.uid &&
+        isValidPledge(request.resource.data, pledgeId);
+
+      allow update, delete: if false;
+    }
+
+    // 6. Contributions Ledger — APPEND-ONLY Actual Received Money; Finance Officers (owner, treasurer) ONLY
+    match /contributions/{contributionId} {
+      allow read: if isEventMember(resource.data.eventId);
+
+      allow create: if isFinanceOfficer(request.resource.data.eventId) &&
+        request.resource.data.recordedByUid == request.auth.uid &&
+        isValidContribution(request.resource.data, contributionId);
+
+      allow update, delete: if false;
+    }
+
+    // 7. Payment Receipt History — APPEND-ONLY; Finance Officers (owner, treasurer) ONLY
+    match /payments/{paymentId} {
+      allow read: if isEventMember(resource.data.eventId);
+
+      allow create: if isFinanceOfficer(request.resource.data.eventId) &&
+        request.resource.data.recordedByUid == request.auth.uid &&
+        isValidPayment(request.resource.data, paymentId);
+
+      allow update, delete: if false;
+    }
+
+    // 8. Event Vendor Expenses — APPEND-ONLY; Finance Officers (owner, treasurer) ONLY
+    match /expenses/{expenseId} {
+      allow read: if isEventMember(resource.data.eventId);
+
+      allow create: if isFinanceOfficer(request.resource.data.eventId) &&
+        request.resource.data.recordedByUid == request.auth.uid &&
+        isValidExpense(request.resource.data, expenseId);
+
+      allow update, delete: if false;
+    }
+
+    // 9. Event Announcements — Audience-scoped reads (ALL_MEMBERS vs COMMITTEE_ONLY); Committee Officers post/edit
+    match /announcements/{announcementId} {
+      allow read: if isCommitteeOfficer(resource.data.eventId) ||
+        (resource.data.audience == 'ALL_MEMBERS' && isEventMember(resource.data.eventId));
+
+      allow create: if isCommitteeOfficer(request.resource.data.eventId) &&
+        request.resource.data.postedByUid == request.auth.uid &&
+        isValidAnnouncement(request.resource.data, announcementId);
+
+      allow update: if isCommitteeOfficer(resource.data.eventId) &&
+        isValidAnnouncement(request.resource.data, announcementId) &&
+        areImmutableFieldsUnchanged(['id', 'eventId', 'postedByUid', 'createdAt']);
+
+      allow delete: if false;
+    }
+
+    // 10. Published Reconciliation Reports — APPEND-ONLY deterministic 4-way snapshots; Finance Officers ONLY
+    match /reports/{reportId} {
+      allow read: if isEventMember(resource.data.eventId);
+
+      allow create: if isFinanceOfficer(request.resource.data.eventId) &&
+        request.resource.data.publishedByUid == request.auth.uid &&
+        isValidReport(request.resource.data, reportId);
+
+      allow update, delete: if false;
+    }
+
+    // 11. Event Settings — Readable by active event members; writable only by event owner
+    match /settings/{eventId} {
+      allow read: if isEventMember(eventId);
+
+      allow create: if (isEventOwner(eventId) || isInitialEventOwnerBootstrap(eventId)) &&
+        request.resource.data.updatedByUid == request.auth.uid &&
+        isValidSettings(request.resource.data, eventId);
+
+      allow update: if isEventOwner(eventId) &&
+        request.resource.data.updatedByUid == request.auth.uid &&
+        isValidSettings(request.resource.data, eventId) &&
+        areImmutableFieldsUnchanged(['eventId', 'createdAt']);
+
+      allow delete: if false;
+    }
+
+    // 12. Audit Logs — APPEND-ONLY; event logs isolated to event members, platform logs isolated to platform admin
+    match /audit_logs/{logId} {
+      allow read: if (resource.data.eventId is string && isEventMember(resource.data.eventId)) ||
+        (resource.data.eventId == null && isPlatformAdmin());
+
+      allow create: if isAuthenticated() &&
+        request.resource.data.actorUid == request.auth.uid &&
+        isValidAuditLog(request.resource.data, logId) &&
+        (
+          isPlatformAdmin() ||
+          (
+            request.resource.data.eventId is string &&
+            (
+              isCommitteeOfficer(request.resource.data.eventId) ||
+              isInitialEventOwnerBootstrap(request.resource.data.eventId)
+            )
+          )
+        );
+
+      allow update, delete: if false;
+    }
+
+    // 13. Support Tickets — Creator read/create ('open'); Platform Admin read/update status & resolutionNote
+    match /support_tickets/{ticketId} {
+      allow read: if isAuthenticated() &&
+        (resource.data.createdByUid == request.auth.uid || isPlatformAdmin());
+
+      allow create: if isAuthenticated() &&
+        request.resource.data.createdByUid == request.auth.uid &&
+        request.resource.data.status == 'open' &&
+        isValidSupportTicket(request.resource.data, ticketId);
+
+      allow update: if isPlatformAdmin() &&
+        isValidSupportTicket(request.resource.data, ticketId) &&
+        areImmutableFieldsUnchanged([
+          'id', 'createdByUid', 'eventTitle', 'subject', 'message', 'createdAt'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // Default Deny All Other Paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
