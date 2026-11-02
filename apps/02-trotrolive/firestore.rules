@@ -1,0 +1,722 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — TrotroLive (App #02)
+// ===============================================================
+//
+// Ghana public transport trotro corridor graph, effective fares in positive integer pesewas
+// (1 GHS = 100 pesewas), private commuter saved routes, and moderated community reports.
+//
+// 1. Collection: users/{uid}
+//    Fields:
+//      - uid: string (required, immutable, == uid, 1..128 chars)
+//      - fullName: string (required, 1..120 chars)
+//      - email: string (required, valid email, <= 254 chars)
+//      - role: 'passenger' | 'contributor' | 'moderator' | 'admin'
+//              (self-create restricted to 'passenger' | 'contributor'; role immutable for non-admin)
+//      - homeCorridor: string (required, 1..160 chars)
+//      - createdAt: timestamp | ISO-8601 string (required, immutable)
+//      - updatedAt: timestamp | ISO-8601 string (optional)
+//
+// 2. Collection: moderators/{uid}
+//    Fields:
+//      - uid: string (required, immutable, == uid, 1..128 chars)
+//      - fullName: string (required, 1..120 chars)
+//      - corridorScope: string (required, 1..160 chars)
+//      - role: 'moderator' | 'admin' (required)
+//      - active: bool (required)
+//      - assignedByUid: string (required, 1..128 chars)
+//      - createdAt: timestamp | ISO-8601 string (required, immutable)
+//      - updatedAt: timestamp | ISO-8601 string (optional)
+//
+// 3. Collection: stations/{stationId}
+//    Fields:
+//      - id: string (required, immutable, == stationId, 1..128 chars)
+//      - name: string (required, 1..160 chars)
+//      - localCallName: string (required, 1..160 chars)
+//      - corridor: string (required, 1..160 chars)
+//      - landmark: string (required, 1..240 chars)
+//      - latitude: number (required, -90..90)
+//      - longitude: number (required, -180..180)
+//      - covered: bool (required)
+//      - active: bool (required)
+//      - lastVerifiedAt: timestamp | ISO-8601 string (required)
+//      - updatedByUid: string (required, == request.auth.uid, 1..128 chars)
+//
+// 4. Collection: routes/{routeId}
+//    Fields:
+//      - id: string (required, immutable, == routeId, 1..128 chars)
+//      - code: string (required, 1..40 chars)
+//      - name: string (required, 1..200 chars)
+//      - mateCallOut: string (required, 1..200 chars)
+//      - originStationId: string (required, 1..128 chars)
+//      - destinationStationId: string (required, 1..128 chars, != originStationId)
+//      - corridor: string (required, 1..160 chars)
+//      - unionName: string (required, 1..160 chars)
+//      - estimatedMinutes: int (required, 1..600)
+//      - active: bool (required)
+//      - lastVerifiedAt: timestamp | ISO-8601 string (required)
+//      - updatedByUid: string (required, == request.auth.uid, 1..128 chars)
+//
+// 5. Collection: route_segments/{segmentId}
+//    Fields:
+//      - id: string (required, immutable, == segmentId, 1..128 chars)
+//      - routeId: string (required, immutable, 1..128 chars)
+//      - sequence: int (required, 1..500)
+//      - fromStationId: string (required, 1..128 chars)
+//      - toStationId: string (required, 1..128 chars, != fromStationId)
+//      - distanceKm: number (required, > 0, <= 2000)
+//      - typicalMinutes: int (required, 1..600)
+//      - roadVia: string (required, 1..240 chars)
+//
+// 6. Collection: route_stops/{stopId}
+//    Fields:
+//      - id: string (required, immutable, == stopId, 1..128 chars)
+//      - routeId: string (required, immutable, 1..128 chars)
+//      - stationId: string (required, 1..128 chars)
+//      - stopOrder: int (required, 1..500)
+//      - stopName: string (required, 1..160 chars)
+//      - alightLandmark: string (required, 1..240 chars)
+//      - isTransferHub: bool (required)
+//
+// 7. Collection: fares/{fareId}
+//    Fields:
+//      - id: string (required, immutable, == fareId, 1..128 chars)
+//      - routeId: string (required, immutable, 1..128 chars)
+//      - originStationId: string (required, 1..128 chars)
+//      - destinationStationId: string (required, 1..128 chars, != originStationId)
+//      - amountPesewas: int (required, 1..50000)
+//      - effectiveFrom: string (required, YYYY-MM-DD)
+//      - source: 'GPRTU_TARIFF' | 'MODERATOR_VERIFIED' (required)
+//      - active: bool (required)
+//      - verifiedAt: timestamp | ISO-8601 string (required)
+//      - verifiedByUid: string (required, == request.auth.uid, 1..128 chars)
+//
+// 8. Collection: fare_reports/{reportId}
+//    Fields:
+//      - id, routeId, originStationId, destinationStationId (immutable)
+//      - reportedPesewas: int (required, immutable, 1..50000)
+//      - mateNote: string (required, immutable, 1..500 chars)
+//      - status: 'pending_review' | 'verified' | 'disputed'
+//      - reporterUid: string (required, immutable, == request.auth.uid on create)
+//      - reporterName: string (required, immutable, 1..120 chars)
+//      - moderationNote: string (required, 0..1000 chars; '' on create)
+//      - businessDate: string (required, immutable, YYYY-MM-DD)
+//      - createdAt: timestamp | ISO-8601 string (required, immutable)
+//      - reviewedAt: timestamp | ISO-8601 string | null (null on create; timestamp/ISO on update)
+//      - reviewedByUid: string | null (null on create; == request.auth.uid on update)
+//
+// 9. Collection: route_reports/{reportId}
+//    Fields:
+//      - id, routeId, stationId (string | null), reportType, summary (all immutable)
+//      - reportType: 'DIVERSION' | 'FLOODING' | 'HEAVY_TRAFFIC' | 'BAY_MOVED' | 'LONG_QUEUE'
+//      - status: 'pending_review' | 'verified' | 'disputed' | 'resolved'
+//      - reporterUid: string (required, immutable, == request.auth.uid on create)
+//      - reporterName: string (required, immutable, 1..120 chars)
+//      - moderationNote: string (required, 0..1000 chars; '' on create)
+//      - createdAt: timestamp | ISO-8601 string (required, immutable)
+//      - reviewedAt: timestamp | ISO-8601 string | null (null on create; timestamp/ISO on update)
+//      - reviewedByUid: string | null (null on create; == request.auth.uid on update)
+//
+// 10. Collection: saved_routes/{savedId} (Deterministic ID: {uid}_{originStationId}_{destinationStationId})
+//     Fields:
+//       - id: string (required, immutable, == savedId)
+//       - uid: string (required, immutable, == request.auth.uid)
+//       - label: string (required, 1..160 chars)
+//       - originStationId: string (required, immutable, 1..128 chars)
+//       - destinationStationId: string (required, immutable, 1..128 chars, != originStationId)
+//       - preferredRouteId: string | null (required, null or 1..128 chars)
+//       - createdAt: timestamp | ISO-8601 string (required, immutable)
+//
+// 11. Collection: audit_logs/{logId} (APPEND-ONLY)
+//     Fields:
+//       - id: string (required, == logId, 1..128 chars)
+//       - actorUid: string (required, == request.auth.uid, 1..128 chars)
+//       - actorName: string (required, 1..120 chars)
+//       - action: string (required, 1..120 chars)
+//       - targetCollection: string (required, 1..80 chars)
+//       - targetId: string (required, 1..128 chars)
+//       - details: string (required, 1..2000 chars)
+//       - createdAt: timestamp | ISO-8601 string (required)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions — Authentication & Role-Based Access Control
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isDocOwner() {
+      return isAuthenticated() && resource != null && request.auth.uid == resource.data.uid;
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+             request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+             request.resource.data.uid == resource.data.uid;
+    }
+
+    function isAdmin() {
+      return isAuthenticated() && (
+        request.auth.token.get('admin', false) == true ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin') ||
+        (exists(/databases/$(database)/documents/moderators/$(request.auth.uid)) &&
+         get(/databases/$(database)/documents/moderators/$(request.auth.uid)).data.active == true &&
+         get(/databases/$(database)/documents/moderators/$(request.auth.uid)).data.role == 'admin')
+      );
+    }
+
+    function isModeratorOrAdmin() {
+      return isAdmin() || (
+        isAuthenticated() &&
+        exists(/databases/$(database)/documents/moderators/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/moderators/$(request.auth.uid)).data.active == true
+      );
+    }
+
+    // ===============================================================
+    // Helper Functions — Schema, Type, Range & Size Validation
+    // ===============================================================
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isNonEmptyString(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    function isBoundedString(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    function isNullableNonEmptyString(val, maxLen) {
+      return val == null || isNonEmptyString(val, maxLen);
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+             email.size() >= 3 &&
+             email.size() <= 254 &&
+             email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidTimestampField(val) {
+      return val is timestamp ||
+             (val is string &&
+              val.size() >= 10 &&
+              val.size() <= 40 &&
+              val.matches("^\\d{4}-\\d{2}-\\d{2}(T\\d{2}:\\d{2}:\\d{2}.*)?$"));
+    }
+
+    function isValidYmdDate(val) {
+      return val is string &&
+             val.size() == 10 &&
+             val.matches("^\\d{4}-\\d{2}-\\d{2}$");
+    }
+
+    function isValidPesewas(val) {
+      return val is int && val >= 1 && val <= 50000;
+    }
+
+    function isValidLatitude(val) {
+      return val is number && val >= -90 && val <= 90;
+    }
+
+    function isValidLongitude(val) {
+      return val is number && val >= -180 && val <= 180;
+    }
+
+    // ===============================================================
+    // Domain Validators (Invoked on BOTH create and update)
+    // ===============================================================
+
+    function isValidUser(data, uid) {
+      return hasRequiredFields(['uid', 'fullName', 'email', 'role', 'homeCorridor', 'createdAt']) &&
+             hasOnlyAllowedFields([
+               'uid', 'fullName', 'email', 'role', 'homeCorridor', 'createdAt', 'updatedAt'
+             ]) &&
+             data.uid == uid &&
+             isNonEmptyString(data.uid, 128) &&
+             isNonEmptyString(data.fullName, 120) &&
+             isValidEmail(data.email) &&
+             data.role in ['passenger', 'contributor', 'moderator', 'admin'] &&
+             isNonEmptyString(data.homeCorridor, 160) &&
+             isValidTimestampField(data.createdAt) &&
+             (!('updatedAt' in data) || isValidTimestampField(data.updatedAt));
+    }
+
+    function isValidModerator(data, uid) {
+      return hasRequiredFields([
+               'uid', 'fullName', 'corridorScope', 'role', 'active', 'assignedByUid', 'createdAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'uid', 'fullName', 'corridorScope', 'role', 'active',
+               'assignedByUid', 'createdAt', 'updatedAt'
+             ]) &&
+             data.uid == uid &&
+             isNonEmptyString(data.uid, 128) &&
+             isNonEmptyString(data.fullName, 120) &&
+             isNonEmptyString(data.corridorScope, 160) &&
+             data.role in ['moderator', 'admin'] &&
+             data.active is bool &&
+             isNonEmptyString(data.assignedByUid, 128) &&
+             isValidTimestampField(data.createdAt) &&
+             (!('updatedAt' in data) || isValidTimestampField(data.updatedAt));
+    }
+
+    function isValidStation(data, stationId) {
+      return hasRequiredFields([
+               'id', 'name', 'localCallName', 'corridor', 'landmark',
+               'latitude', 'longitude', 'covered', 'active', 'lastVerifiedAt', 'updatedByUid'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'name', 'localCallName', 'corridor', 'landmark',
+               'latitude', 'longitude', 'covered', 'active', 'lastVerifiedAt', 'updatedByUid'
+             ]) &&
+             data.id == stationId &&
+             isNonEmptyString(data.id, 128) &&
+             isNonEmptyString(data.name, 160) &&
+             isNonEmptyString(data.localCallName, 160) &&
+             isNonEmptyString(data.corridor, 160) &&
+             isNonEmptyString(data.landmark, 240) &&
+             isValidLatitude(data.latitude) &&
+             isValidLongitude(data.longitude) &&
+             data.covered is bool &&
+             data.active is bool &&
+             isValidTimestampField(data.lastVerifiedAt) &&
+             isNonEmptyString(data.updatedByUid, 128) &&
+             data.updatedByUid == request.auth.uid;
+    }
+
+    function isValidRoute(data, routeId) {
+      return hasRequiredFields([
+               'id', 'code', 'name', 'mateCallOut', 'originStationId', 'destinationStationId',
+               'corridor', 'unionName', 'estimatedMinutes', 'active', 'lastVerifiedAt', 'updatedByUid'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'code', 'name', 'mateCallOut', 'originStationId', 'destinationStationId',
+               'corridor', 'unionName', 'estimatedMinutes', 'active', 'lastVerifiedAt', 'updatedByUid'
+             ]) &&
+             data.id == routeId &&
+             isNonEmptyString(data.id, 128) &&
+             isNonEmptyString(data.code, 40) &&
+             isNonEmptyString(data.name, 200) &&
+             isNonEmptyString(data.mateCallOut, 200) &&
+             isNonEmptyString(data.originStationId, 128) &&
+             isNonEmptyString(data.destinationStationId, 128) &&
+             data.originStationId != data.destinationStationId &&
+             isNonEmptyString(data.corridor, 160) &&
+             isNonEmptyString(data.unionName, 160) &&
+             data.estimatedMinutes is int &&
+             data.estimatedMinutes >= 1 &&
+             data.estimatedMinutes <= 600 &&
+             data.active is bool &&
+             isValidTimestampField(data.lastVerifiedAt) &&
+             isNonEmptyString(data.updatedByUid, 128) &&
+             data.updatedByUid == request.auth.uid;
+    }
+
+    function isValidRouteSegment(data, segmentId) {
+      return hasRequiredFields([
+               'id', 'routeId', 'sequence', 'fromStationId', 'toStationId',
+               'distanceKm', 'typicalMinutes', 'roadVia'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'routeId', 'sequence', 'fromStationId', 'toStationId',
+               'distanceKm', 'typicalMinutes', 'roadVia'
+             ]) &&
+             data.id == segmentId &&
+             isNonEmptyString(data.id, 128) &&
+             isNonEmptyString(data.routeId, 128) &&
+             data.sequence is int &&
+             data.sequence >= 1 &&
+             data.sequence <= 500 &&
+             isNonEmptyString(data.fromStationId, 128) &&
+             isNonEmptyString(data.toStationId, 128) &&
+             data.fromStationId != data.toStationId &&
+             data.distanceKm is number &&
+             data.distanceKm > 0 &&
+             data.distanceKm <= 2000 &&
+             data.typicalMinutes is int &&
+             data.typicalMinutes >= 1 &&
+             data.typicalMinutes <= 600 &&
+             isNonEmptyString(data.roadVia, 240);
+    }
+
+    function isValidRouteStop(data, stopId) {
+      return hasRequiredFields([
+               'id', 'routeId', 'stationId', 'stopOrder',
+               'stopName', 'alightLandmark', 'isTransferHub'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'routeId', 'stationId', 'stopOrder',
+               'stopName', 'alightLandmark', 'isTransferHub'
+             ]) &&
+             data.id == stopId &&
+             isNonEmptyString(data.id, 128) &&
+             isNonEmptyString(data.routeId, 128) &&
+             isNonEmptyString(data.stationId, 128) &&
+             data.stopOrder is int &&
+             data.stopOrder >= 1 &&
+             data.stopOrder <= 500 &&
+             isNonEmptyString(data.stopName, 160) &&
+             isNonEmptyString(data.alightLandmark, 240) &&
+             data.isTransferHub is bool;
+    }
+
+    function isValidFare(data, fareId) {
+      return hasRequiredFields([
+               'id', 'routeId', 'originStationId', 'destinationStationId',
+               'amountPesewas', 'effectiveFrom', 'source', 'active',
+               'verifiedAt', 'verifiedByUid'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'routeId', 'originStationId', 'destinationStationId',
+               'amountPesewas', 'effectiveFrom', 'source', 'active',
+               'verifiedAt', 'verifiedByUid'
+             ]) &&
+             data.id == fareId &&
+             isNonEmptyString(data.id, 128) &&
+             isNonEmptyString(data.routeId, 128) &&
+             isNonEmptyString(data.originStationId, 128) &&
+             isNonEmptyString(data.destinationStationId, 128) &&
+             data.originStationId != data.destinationStationId &&
+             isValidPesewas(data.amountPesewas) &&
+             isValidYmdDate(data.effectiveFrom) &&
+             data.source in ['GPRTU_TARIFF', 'MODERATOR_VERIFIED'] &&
+             data.active is bool &&
+             isValidTimestampField(data.verifiedAt) &&
+             isNonEmptyString(data.verifiedByUid, 128) &&
+             data.verifiedByUid == request.auth.uid;
+    }
+
+    function isValidFareReport(data, reportId) {
+      return hasRequiredFields([
+               'id', 'routeId', 'originStationId', 'destinationStationId',
+               'reportedPesewas', 'mateNote', 'status', 'reporterUid', 'reporterName',
+               'moderationNote', 'businessDate', 'createdAt', 'reviewedAt', 'reviewedByUid'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'routeId', 'originStationId', 'destinationStationId',
+               'reportedPesewas', 'mateNote', 'status', 'reporterUid', 'reporterName',
+               'moderationNote', 'businessDate', 'createdAt', 'reviewedAt', 'reviewedByUid'
+             ]) &&
+             data.id == reportId &&
+             isNonEmptyString(data.id, 128) &&
+             isNonEmptyString(data.routeId, 128) &&
+             isNonEmptyString(data.originStationId, 128) &&
+             isNonEmptyString(data.destinationStationId, 128) &&
+             data.originStationId != data.destinationStationId &&
+             isValidPesewas(data.reportedPesewas) &&
+             isNonEmptyString(data.mateNote, 500) &&
+             data.status in ['pending_review', 'verified', 'disputed'] &&
+             isNonEmptyString(data.reporterUid, 128) &&
+             isNonEmptyString(data.reporterName, 120) &&
+             isBoundedString(data.moderationNote, 1000) &&
+             isValidYmdDate(data.businessDate) &&
+             isValidTimestampField(data.createdAt) &&
+             (data.reviewedAt == null || isValidTimestampField(data.reviewedAt)) &&
+             isNullableNonEmptyString(data.reviewedByUid, 128);
+    }
+
+    function isValidRouteReport(data, reportId) {
+      return hasRequiredFields([
+               'id', 'routeId', 'stationId', 'reportType', 'summary', 'status',
+               'reporterUid', 'reporterName', 'moderationNote',
+               'createdAt', 'reviewedAt', 'reviewedByUid'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'routeId', 'stationId', 'reportType', 'summary', 'status',
+               'reporterUid', 'reporterName', 'moderationNote',
+               'createdAt', 'reviewedAt', 'reviewedByUid'
+             ]) &&
+             data.id == reportId &&
+             isNonEmptyString(data.id, 128) &&
+             isNonEmptyString(data.routeId, 128) &&
+             isNullableNonEmptyString(data.stationId, 128) &&
+             data.reportType in [
+               'DIVERSION', 'FLOODING', 'HEAVY_TRAFFIC', 'BAY_MOVED', 'LONG_QUEUE'
+             ] &&
+             isNonEmptyString(data.summary, 600) &&
+             data.status in ['pending_review', 'verified', 'disputed', 'resolved'] &&
+             isNonEmptyString(data.reporterUid, 128) &&
+             isNonEmptyString(data.reporterName, 120) &&
+             isBoundedString(data.moderationNote, 1000) &&
+             isValidTimestampField(data.createdAt) &&
+             (data.reviewedAt == null || isValidTimestampField(data.reviewedAt)) &&
+             isNullableNonEmptyString(data.reviewedByUid, 128);
+    }
+
+    function isValidSavedRoute(data, savedId) {
+      return hasRequiredFields([
+               'id', 'uid', 'label', 'originStationId',
+               'destinationStationId', 'preferredRouteId', 'createdAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'uid', 'label', 'originStationId',
+               'destinationStationId', 'preferredRouteId', 'createdAt'
+             ]) &&
+             isNonEmptyString(data.uid, 128) &&
+             isNonEmptyString(data.originStationId, 128) &&
+             isNonEmptyString(data.destinationStationId, 128) &&
+             data.originStationId != data.destinationStationId &&
+             savedId == data.uid + '_' + data.originStationId + '_' + data.destinationStationId &&
+             data.id == savedId &&
+             isNonEmptyString(data.id, 400) &&
+             isNonEmptyString(data.label, 160) &&
+             isNullableNonEmptyString(data.preferredRouteId, 128) &&
+             isValidTimestampField(data.createdAt);
+    }
+
+    function isValidAuditLog(data, logId) {
+      return hasRequiredFields([
+               'id', 'actorUid', 'actorName', 'action',
+               'targetCollection', 'targetId', 'details', 'createdAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'actorUid', 'actorName', 'action',
+               'targetCollection', 'targetId', 'details', 'createdAt'
+             ]) &&
+             data.id == logId &&
+             isNonEmptyString(data.id, 128) &&
+             isNonEmptyString(data.actorUid, 128) &&
+             isNonEmptyString(data.actorName, 120) &&
+             isNonEmptyString(data.action, 120) &&
+             isNonEmptyString(data.targetCollection, 80) &&
+             isNonEmptyString(data.targetId, 128) &&
+             isNonEmptyString(data.details, 2000) &&
+             isValidTimestampField(data.createdAt);
+    }
+
+    // ===============================================================
+    // Collection Security Rules
+    // ===============================================================
+
+    // 1. User Profiles — PII protected (owner or admin read; no self-escalation to moderator/admin)
+    match /users/{uid} {
+      allow read: if isOwner(uid) || isAdmin();
+
+      allow create: if isAuthenticated() &&
+                       isValidUser(request.resource.data, uid) &&
+                       (
+                         (isOwner(uid) &&
+                          uidUnchanged() &&
+                          request.resource.data.role in ['passenger', 'contributor']) ||
+                         isAdmin()
+                       );
+
+      allow update: if isAuthenticated() &&
+                       uidNotModified() &&
+                       isValidUser(request.resource.data, uid) &&
+                       areImmutableFieldsUnchanged(['uid', 'createdAt']) &&
+                       (
+                         (isOwner(uid) &&
+                          request.resource.data.role == resource.data.role) ||
+                         isAdmin()
+                       );
+
+      allow delete: if false;
+    }
+
+    // 2. Moderators — Self or Moderator/Admin read; strictly Admin-only minting & updates
+    match /moderators/{uid} {
+      allow read: if isOwner(uid) || isModeratorOrAdmin();
+
+      allow create: if isAdmin() &&
+                       isValidModerator(request.resource.data, uid);
+
+      allow update: if isAdmin() &&
+                       isValidModerator(request.resource.data, uid) &&
+                       areImmutableFieldsUnchanged(['uid', 'createdAt']);
+
+      allow delete: if false;
+    }
+
+    // 3. Stations — Authenticated commuter read; Moderator/Admin write; archive via active=false
+    match /stations/{stationId} {
+      allow read: if isAuthenticated();
+
+      allow create: if isModeratorOrAdmin() &&
+                       isValidStation(request.resource.data, stationId);
+
+      allow update: if isModeratorOrAdmin() &&
+                       isValidStation(request.resource.data, stationId) &&
+                       areImmutableFieldsUnchanged(['id']);
+
+      allow delete: if false;
+    }
+
+    // 4. Trotro Routes — Authenticated commuter read; Moderator/Admin write
+    match /routes/{routeId} {
+      allow read: if isAuthenticated();
+
+      allow create: if isModeratorOrAdmin() &&
+                       isValidRoute(request.resource.data, routeId);
+
+      allow update: if isModeratorOrAdmin() &&
+                       isValidRoute(request.resource.data, routeId) &&
+                       areImmutableFieldsUnchanged(['id']);
+
+      allow delete: if false;
+    }
+
+    // 5. Route Segments — Authenticated commuter read; Moderator/Admin write
+    match /route_segments/{segmentId} {
+      allow read: if isAuthenticated();
+
+      allow create: if isModeratorOrAdmin() &&
+                       isValidRouteSegment(request.resource.data, segmentId);
+
+      allow update: if isModeratorOrAdmin() &&
+                       isValidRouteSegment(request.resource.data, segmentId) &&
+                       areImmutableFieldsUnchanged(['id', 'routeId']);
+
+      allow delete: if false;
+    }
+
+    // 6. Route Stops — Authenticated commuter read; Moderator/Admin write
+    match /route_stops/{stopId} {
+      allow read: if isAuthenticated();
+
+      allow create: if isModeratorOrAdmin() &&
+                       isValidRouteStop(request.resource.data, stopId);
+
+      allow update: if isModeratorOrAdmin() &&
+                       isValidRouteStop(request.resource.data, stopId) &&
+                       areImmutableFieldsUnchanged(['id', 'routeId']);
+
+      allow delete: if false;
+    }
+
+    // 7. Effective Fares — Authenticated commuter read; Moderator/Admin write
+    match /fares/{fareId} {
+      allow read: if isAuthenticated();
+
+      allow create: if isModeratorOrAdmin() &&
+                       isValidFare(request.resource.data, fareId);
+
+      allow update: if isModeratorOrAdmin() &&
+                       isValidFare(request.resource.data, fareId) &&
+                       areImmutableFieldsUnchanged(['id', 'routeId']);
+
+      allow delete: if false;
+    }
+
+    // 8. Community Fare Reports — Commuter create (pending_review); Moderator/Admin review update
+    match /fare_reports/{reportId} {
+      allow read: if isAuthenticated();
+
+      allow create: if isAuthenticated() &&
+                       isValidFareReport(request.resource.data, reportId) &&
+                       request.resource.data.reporterUid == request.auth.uid &&
+                       request.resource.data.status == 'pending_review' &&
+                       request.resource.data.moderationNote == '' &&
+                       request.resource.data.reviewedAt == null &&
+                       request.resource.data.reviewedByUid == null;
+
+      allow update: if isModeratorOrAdmin() &&
+                       isValidFareReport(request.resource.data, reportId) &&
+                       areImmutableFieldsUnchanged([
+                         'id', 'routeId', 'originStationId', 'destinationStationId',
+                         'reportedPesewas', 'mateNote', 'reporterUid', 'reporterName',
+                         'businessDate', 'createdAt'
+                       ]) &&
+                       request.resource.data.status in ['verified', 'disputed'] &&
+                       request.resource.data.reviewedByUid == request.auth.uid &&
+                       isValidTimestampField(request.resource.data.reviewedAt);
+
+      allow delete: if false;
+    }
+
+    // 9. Community Route Condition Reports — Commuter create (pending_review); Moderator/Admin review update
+    match /route_reports/{reportId} {
+      allow read: if isAuthenticated();
+
+      allow create: if isAuthenticated() &&
+                       isValidRouteReport(request.resource.data, reportId) &&
+                       request.resource.data.reporterUid == request.auth.uid &&
+                       request.resource.data.status == 'pending_review' &&
+                       request.resource.data.moderationNote == '' &&
+                       request.resource.data.reviewedAt == null &&
+                       request.resource.data.reviewedByUid == null;
+
+      allow update: if isModeratorOrAdmin() &&
+                       isValidRouteReport(request.resource.data, reportId) &&
+                       areImmutableFieldsUnchanged([
+                         'id', 'routeId', 'stationId', 'reportType',
+                         'summary', 'reporterUid', 'reporterName', 'createdAt'
+                       ]) &&
+                       request.resource.data.status in ['verified', 'disputed', 'resolved'] &&
+                       request.resource.data.reviewedByUid == request.auth.uid &&
+                       isValidTimestampField(request.resource.data.reviewedAt);
+
+      allow delete: if false;
+    }
+
+    // 10. Saved Routes — Strictly private to document owner (moderators/admins blocked from cross-user access)
+    match /saved_routes/{savedId} {
+      allow get: if isAuthenticated() && (
+                   (resource != null && resource.data.uid == request.auth.uid) ||
+                   (resource == null &&
+                    savedId.matches("^" + request.auth.uid + "_.*"))
+                 );
+
+      allow list: if isDocOwner();
+
+      allow create: if isAuthenticated() &&
+                       uidUnchanged() &&
+                       request.resource.data.uid == request.auth.uid &&
+                       isValidSavedRoute(request.resource.data, savedId);
+
+      allow update: if isDocOwner() &&
+                       uidNotModified() &&
+                       request.resource.data.uid == request.auth.uid &&
+                       isValidSavedRoute(request.resource.data, savedId) &&
+                       areImmutableFieldsUnchanged([
+                         'id', 'uid', 'originStationId', 'destinationStationId', 'createdAt'
+                       ]);
+
+      allow delete: if isDocOwner();
+    }
+
+    // 11. Audit Logs — Append-only ledger; Moderator/Admin read & self-attributed create only
+    match /audit_logs/{logId} {
+      allow read: if isModeratorOrAdmin();
+
+      allow create: if isModeratorOrAdmin() &&
+                       isValidAuditLog(request.resource.data, logId) &&
+                       request.resource.data.actorUid == request.auth.uid;
+
+      allow update, delete: if false;
+    }
+
+    // Default Deny — Reject all unmatched collections and paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

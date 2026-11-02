@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="TrotroLive">
+  <rect width="128" height="128" rx="26" fill="#0f4c81"/>
+  <rect x="18" y="34" width="92" height="54" rx="12" fill="#facc15"/>
+  <rect x="26" y="42" width="22" height="18" rx="4" fill="#0f172a"/>
+  <rect x="54" y="42" width="22" height="18" rx="4" fill="#0f172a"/>
+  <rect x="82" y="42" width="20" height="18" rx="4" fill="#0f172a"/>
+  <rect x="18" y="68" width="92" height="8" fill="#dc2626"/>
+  <circle cx="38" cy="92" r="11" fill="#0f172a"/>
+  <circle cx="38" cy="92" r="5" fill="#e2e8f0"/>
+  <circle cx="90" cy="92" r="11" fill="#0f172a"/>
+  <circle cx="90" cy="92" r="5" fill="#e2e8f0"/>
+</svg>
