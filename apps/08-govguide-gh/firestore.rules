@@ -1,0 +1,594 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — GovGuide GH (App #08)
+// ===============================================================
+//
+// Ghana Context & Core Security Invariants:
+// - Verified-Only Publication Gate:
+//   * Public visitors and citizens can read `services/{serviceId}` ONLY when
+//     `resource.data.isPublished == true && resource.data.verificationStatus == 'VERIFIED'`.
+//   * Unverified drafts (`isPublished == false` or `verificationStatus == 'NOT_YET_VERIFIED'`)
+//     are hidden from citizens and anonymous visitors, and readable ONLY by staff
+//     (`editor`, `content_reviewer`, `admin`).
+//   * Publishing (`request.resource.data.isPublished == true`) on `create` or `update`
+//     is STRICTLY restricted to `content_reviewer` and `admin` roles AND requires
+//     `verificationStatus == 'VERIFIED'`, a non-empty `sourceCitation` (>= 5 trimmed chars),
+//     and a valid `YYYY-MM-DD` `lastVerifiedDate`. Editors and citizens CANNOT publish!
+// - Integer-Pesewa Statutory Fee Integrity:
+//   * `service_fees/{feeId}` stores statutory fees strictly in non-negative integer
+//     pesewas (`feePesewas is int && feePesewas >= 0`, 1 GHS = 100 pesewas) alongside
+//     explicit `isFeeVerified is bool`.
+// - Private Citizen Checklists (Ghana Data Protection Act, 2012 — Act 843):
+//   * `saved_checklists/{checklistId}` uses deterministic ID `{uid}_{serviceId}` and
+//     is strictly isolated to `uid == request.auth.uid` for reads, writes, and deletes.
+// - Role Escalation Prevention:
+//   * Self-created `users/{uid}` profiles MUST set `role == 'citizen'`; owners cannot
+//     modify `uid`, `role`, or `createdAt`.
+//
+// 1. Collection: users/{uid}
+//    Document ID: {uid} (Firebase Auth UID)
+//    Fields:
+//      - id: string (optional, immutable if present, == uid, 1..128 chars)
+//      - uid: string (required, immutable, == uid, 1..128 chars)
+//      - displayName: string (required, 1..120 chars)
+//      - email: string (required, valid email format, 3..254 chars)
+//      - role: 'citizen' | 'editor' | 'content_reviewer' | 'admin'
+//              (required; MUST be 'citizen' on self-create; immutable for owner,
+//               admin-only role updates)
+//      - city: string (required, 0..100 chars)
+//      - createdAt: timestamp | ISO-8601 string (required, immutable)
+//      - updatedAt: timestamp | ISO-8601 string (optional)
+//
+// 2. Collection: services/{serviceId}
+//    Document ID: {serviceId}
+//    Fields:
+//      - id: string (optional, immutable if present, == serviceId, 1..128 chars)
+//      - title: string (required, 1..200 chars)
+//      - agencyName: string (required, 1..200 chars)
+//      - category: 'IDENTITY' | 'TRAVEL' | 'TRANSPORT' | 'BUSINESS' | 'HEALTH_TAX' (required)
+//      - summary: string (required, 1..2000 chars)
+//      - requirements: list<string> (required, 0..50 items, each <= 500 chars)
+//      - steps: list<string> (required, 0..50 items, each <= 500 chars)
+//      - officialPortalUrl: string (required, 0..500 chars, safe URL scheme)
+//      - sourceCitation: string (required, 0..500 chars; >= 5 trimmed chars when published)
+//      - lastVerifiedDate: string (required, 0..40 chars; matches YYYY-MM-DD when published)
+//      - verificationStatus: 'VERIFIED' | 'NOT_YET_VERIFIED'
+//                            (required; MUST equal 'VERIFIED' when isPublished == true)
+//      - isPublished: bool (required; true requires content_reviewer or admin)
+//      - updatedAt: timestamp | ISO-8601 string (required)
+//      - createdAt: timestamp | ISO-8601 string (optional, immutable if present)
+//
+// 3. Collection: service_fees/{feeId}
+//    Document ID: {feeId}
+//    Fields:
+//      - id: string (optional, immutable if present, == feeId, 1..128 chars)
+//      - serviceId: string (required, immutable, 1..128 chars)
+//      - tierLabel: string (required, 1..200 chars)
+//      - feePesewas: int (required, >= 0, <= 100000000000)
+//      - isFeeVerified: bool (required)
+//      - processingTimeline: string (required, 0..200 chars)
+//      - lastVerifiedDate: string (required, 0..40 chars)
+//      - sourceCitation: string (required, 0..500 chars)
+//      - createdAt: timestamp | ISO-8601 string (optional, immutable if present)
+//      - updatedAt: timestamp | ISO-8601 string (optional)
+//
+// 4. Collection: service_offices/{officeId}
+//    Document ID: {officeId}
+//    Fields:
+//      - id: string (optional, immutable if present, == officeId, 1..128 chars)
+//      - serviceId: string (required, immutable, 1..128 chars)
+//      - officeName: string (required, 1..200 chars)
+//      - city: string (required, 1..100 chars)
+//      - region: string (required, 1..100 chars)
+//      - landmarkDirections: string (required, 0..500 chars)
+//      - openingHours: string (required, 0..200 chars)
+//      - isOfficeVerified: bool (required)
+//      - lastVerifiedDate: string (required, 0..40 chars)
+//      - createdAt: timestamp | ISO-8601 string (optional, immutable if present)
+//      - updatedAt: timestamp | ISO-8601 string (optional)
+//
+// 5. Collection: saved_checklists/{checklistId} (Strictly Private — Act 843)
+//    Document ID: Deterministic `{uid}_{serviceId}`
+//    Fields:
+//      - id: string (optional, immutable if present, == checklistId, 1..300 chars)
+//      - uid: string (required, immutable, == request.auth.uid, 1..128 chars)
+//      - serviceId: string (required, immutable, 1..128 chars)
+//      - completedItems: list<string> (required, 0..100 items, each <= 300 chars)
+//      - updatedAt: timestamp | ISO-8601 string (required)
+//      - createdAt: timestamp | ISO-8601 string (optional, immutable if present)
+//
+// 6. Collection: change_suggestions/{suggestionId}
+//    Document ID: {suggestionId}
+//    Fields:
+//      - id: string (optional, immutable if present, == suggestionId, 1..128 chars)
+//      - serviceId: string (required, immutable, 1..128 chars)
+//      - submitterUid: string (required, immutable, == request.auth.uid on create, 1..128 chars)
+//      - note: string (required, immutable, 1..2000 chars)
+//      - officialReferenceUrl: string (required, immutable, 0..500 chars, safe URL scheme)
+//      - status: 'OPEN' | 'REVIEWED' | 'ARCHIVED' (required; MUST equal 'OPEN' on create)
+//      - createdAt: timestamp | ISO-8601 string (required, immutable)
+//      - updatedAt: timestamp | ISO-8601 string (optional)
+//
+// 7. Collection: verification_logs/{logId} (Append-Only Public Verification Audit Trail)
+//    Document ID: {logId}
+//    Fields:
+//      - id: string (optional, == logId, 1..128 chars)
+//      - actorUid: string (required, == request.auth.uid, 1..128 chars)
+//      - serviceId: string (required, 1..128 chars)
+//      - action: string (required, 1..200 chars)
+//      - sourceCitation: string (required, 1..500 chars)
+//      - verifiedDate: string | timestamp (required, YYYY-MM-DD or ISO-8601)
+//      - createdAt: timestamp | ISO-8601 string (required)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions — Authentication & Role-Based Access Control
+    // ===============================================================
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAuthenticated() {
+      return isSignedIn();
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isDocOwner() {
+      return isSignedIn() && resource != null && resource.data.uid == request.auth.uid;
+    }
+
+    function signedInUserRole() {
+      let path = /databases/$(database)/documents/users/$(request.auth.uid);
+      return request.auth.token.get('admin', false) == true
+        ? 'admin'
+        : (('role' in request.auth.token && request.auth.token.role is string)
+            ? request.auth.token.role
+            : ((exists(path) && ('role' in get(path).data) && (get(path).data.role is string))
+                ? get(path).data.role
+                : ''));
+    }
+
+    function userRole() {
+      return isSignedIn() ? signedInUserRole() : '';
+    }
+
+    function isAdmin() {
+      return isSignedIn() && userRole() == 'admin';
+    }
+
+    function isReviewerOrAdmin() {
+      return isSignedIn() && (userRole() in ['content_reviewer', 'admin']);
+    }
+
+    function isStaff() {
+      return isSignedIn() && (userRole() in ['editor', 'content_reviewer', 'admin']);
+    }
+
+    // ===============================================================
+    // Helper Functions — Schema, Type, Immutability & Size Bounds
+    // ===============================================================
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function unchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return unchanged(fields);
+    }
+
+    function noExistingFieldsRemoved() {
+      return request.resource.data.keys().hasAll(resource.data.keys());
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+             request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+             request.resource.data.uid == resource.data.uid;
+    }
+
+    function isOptionalMatchingId(data, docId, maxLen) {
+      return !('id' in data) ||
+             (data.id is string &&
+              data.id == docId &&
+              data.id.size() >= 1 &&
+              data.id.size() <= maxLen);
+    }
+
+    function isNonEmptyString(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    function isBoundedString(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+             email.size() >= 3 &&
+             email.size() <= 254 &&
+             email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidSafeUrlField(val) {
+      return val is string &&
+             val.size() <= 500 &&
+             !val.lower().matches("^(javascript|data|vbscript):.*");
+    }
+
+    function isValidYmdDate(val) {
+      return val is string &&
+             val.size() == 10 &&
+             val.matches("^\\d{4}-\\d{2}-\\d{2}$");
+    }
+
+    function isValidTimestampField(val) {
+      return val is timestamp ||
+             (val is string &&
+              val.size() >= 10 &&
+              val.size() <= 40 &&
+              val.matches("^\\d{4}-\\d{2}-\\d{2}.*$"));
+    }
+
+    function isOptionalTimestampField(data, field) {
+      return !(field in data) || isValidTimestampField(data[field]);
+    }
+
+    function isNonNegativePesewas(val) {
+      return val is int && val >= 0 && val <= 100000000000;
+    }
+
+    function isBoundedStringAt(arr, idx, maxItemLen) {
+      return arr.size() <= idx ||
+             (arr[idx] is string && arr[idx].size() <= maxItemLen);
+    }
+
+    function isValidStringList(arr, maxItems, maxItemLen) {
+      return arr is list &&
+             arr.size() <= maxItems &&
+             isBoundedStringAt(arr, 0, maxItemLen) &&
+             isBoundedStringAt(arr, 1, maxItemLen) &&
+             isBoundedStringAt(arr, 2, maxItemLen) &&
+             isBoundedStringAt(arr, 3, maxItemLen) &&
+             isBoundedStringAt(arr, 4, maxItemLen) &&
+             isBoundedStringAt(arr, 5, maxItemLen) &&
+             isBoundedStringAt(arr, 6, maxItemLen) &&
+             isBoundedStringAt(arr, 7, maxItemLen) &&
+             isBoundedStringAt(arr, 8, maxItemLen) &&
+             isBoundedStringAt(arr, 9, maxItemLen) &&
+             (arr.size() == 0 ||
+              (arr[arr.size() - 1] is string && arr[arr.size() - 1].size() <= maxItemLen));
+    }
+
+    // ===============================================================
+    // Domain Validators (Invoked on BOTH create and update)
+    // ===============================================================
+
+    function isValidUser(data, uid) {
+      return hasRequiredFields([
+               'uid', 'displayName', 'email', 'role', 'city', 'createdAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'uid', 'displayName', 'email', 'role',
+               'city', 'createdAt', 'updatedAt'
+             ]) &&
+             isOptionalMatchingId(data, uid, 128) &&
+             data.uid == uid &&
+             isNonEmptyString(data.uid, 128) &&
+             isNonEmptyString(data.displayName, 120) &&
+             isValidEmail(data.email) &&
+             data.role in ['citizen', 'editor', 'content_reviewer', 'admin'] &&
+             isBoundedString(data.city, 100) &&
+             isValidTimestampField(data.createdAt) &&
+             isOptionalTimestampField(data, 'updatedAt');
+    }
+
+    function isValidServiceGuide(data, serviceId) {
+      return hasRequiredFields([
+               'title', 'agencyName', 'category', 'summary',
+               'requirements', 'steps', 'officialPortalUrl',
+               'sourceCitation', 'lastVerifiedDate',
+               'verificationStatus', 'isPublished', 'updatedAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'title', 'agencyName', 'category', 'summary',
+               'requirements', 'steps', 'officialPortalUrl',
+               'sourceCitation', 'lastVerifiedDate',
+               'verificationStatus', 'isPublished',
+               'updatedAt', 'createdAt'
+             ]) &&
+             isOptionalMatchingId(data, serviceId, 128) &&
+             isNonEmptyString(data.title, 200) &&
+             isNonEmptyString(data.agencyName, 200) &&
+             data.category in ['IDENTITY', 'TRAVEL', 'TRANSPORT', 'BUSINESS', 'HEALTH_TAX'] &&
+             isNonEmptyString(data.summary, 2000) &&
+             isValidStringList(data.requirements, 50, 500) &&
+             isValidStringList(data.steps, 50, 500) &&
+             isValidSafeUrlField(data.officialPortalUrl) &&
+             isBoundedString(data.sourceCitation, 500) &&
+             isBoundedString(data.lastVerifiedDate, 40) &&
+             data.verificationStatus in ['VERIFIED', 'NOT_YET_VERIFIED'] &&
+             data.isPublished is bool &&
+             isValidTimestampField(data.updatedAt) &&
+             isOptionalTimestampField(data, 'createdAt');
+    }
+
+    function satisfiesVerifiedPublishGate(data) {
+      return data.verificationStatus == 'VERIFIED' &&
+             data.sourceCitation is string &&
+             data.sourceCitation.size() >= 5 &&
+             data.sourceCitation.trim().size() >= 5 &&
+             data.lastVerifiedDate is string &&
+             data.lastVerifiedDate.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function isAuthorizedServiceWrite(data) {
+      return (data.isPublished == false && isStaff()) ||
+             (data.isPublished == true && isReviewerOrAdmin() && satisfiesVerifiedPublishGate(data));
+    }
+
+    function isValidServiceFee(data, feeId) {
+      return hasRequiredFields([
+               'serviceId', 'tierLabel', 'feePesewas', 'isFeeVerified',
+               'processingTimeline', 'lastVerifiedDate', 'sourceCitation'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'serviceId', 'tierLabel', 'feePesewas', 'isFeeVerified',
+               'processingTimeline', 'lastVerifiedDate', 'sourceCitation',
+               'createdAt', 'updatedAt'
+             ]) &&
+             isOptionalMatchingId(data, feeId, 128) &&
+             isNonEmptyString(data.serviceId, 128) &&
+             isNonEmptyString(data.tierLabel, 200) &&
+             isNonNegativePesewas(data.feePesewas) &&
+             data.isFeeVerified is bool &&
+             isBoundedString(data.processingTimeline, 200) &&
+             isBoundedString(data.lastVerifiedDate, 40) &&
+             isBoundedString(data.sourceCitation, 500) &&
+             isOptionalTimestampField(data, 'createdAt') &&
+             isOptionalTimestampField(data, 'updatedAt');
+    }
+
+    function isValidServiceOffice(data, officeId) {
+      return hasRequiredFields([
+               'serviceId', 'officeName', 'city', 'region',
+               'landmarkDirections', 'openingHours',
+               'isOfficeVerified', 'lastVerifiedDate'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'serviceId', 'officeName', 'city', 'region',
+               'landmarkDirections', 'openingHours',
+               'isOfficeVerified', 'lastVerifiedDate',
+               'createdAt', 'updatedAt'
+             ]) &&
+             isOptionalMatchingId(data, officeId, 128) &&
+             isNonEmptyString(data.serviceId, 128) &&
+             isNonEmptyString(data.officeName, 200) &&
+             isNonEmptyString(data.city, 100) &&
+             isNonEmptyString(data.region, 100) &&
+             isBoundedString(data.landmarkDirections, 500) &&
+             isBoundedString(data.openingHours, 200) &&
+             data.isOfficeVerified is bool &&
+             isBoundedString(data.lastVerifiedDate, 40) &&
+             isOptionalTimestampField(data, 'createdAt') &&
+             isOptionalTimestampField(data, 'updatedAt');
+    }
+
+    function isValidSavedChecklist(data, checklistId) {
+      return hasRequiredFields([
+               'uid', 'serviceId', 'completedItems', 'updatedAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'uid', 'serviceId', 'completedItems', 'updatedAt', 'createdAt'
+             ]) &&
+             isOptionalMatchingId(data, checklistId, 300) &&
+             isNonEmptyString(data.uid, 128) &&
+             isNonEmptyString(data.serviceId, 128) &&
+             checklistId == data.uid + '_' + data.serviceId &&
+             isValidStringList(data.completedItems, 100, 300) &&
+             isValidTimestampField(data.updatedAt) &&
+             isOptionalTimestampField(data, 'createdAt');
+    }
+
+    function isValidChangeSuggestion(data, suggestionId) {
+      return hasRequiredFields([
+               'serviceId', 'submitterUid', 'note',
+               'officialReferenceUrl', 'status', 'createdAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'serviceId', 'submitterUid', 'note',
+               'officialReferenceUrl', 'status', 'createdAt', 'updatedAt'
+             ]) &&
+             isOptionalMatchingId(data, suggestionId, 128) &&
+             isNonEmptyString(data.serviceId, 128) &&
+             isNonEmptyString(data.submitterUid, 128) &&
+             isNonEmptyString(data.note, 2000) &&
+             isValidSafeUrlField(data.officialReferenceUrl) &&
+             data.status in ['OPEN', 'REVIEWED', 'ARCHIVED'] &&
+             isValidTimestampField(data.createdAt) &&
+             isOptionalTimestampField(data, 'updatedAt');
+    }
+
+    function isValidVerificationLog(data, logId) {
+      return hasRequiredFields([
+               'actorUid', 'serviceId', 'action',
+               'sourceCitation', 'verifiedDate', 'createdAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'actorUid', 'serviceId', 'action',
+               'sourceCitation', 'verifiedDate', 'createdAt'
+             ]) &&
+             isOptionalMatchingId(data, logId, 128) &&
+             isNonEmptyString(data.actorUid, 128) &&
+             isNonEmptyString(data.serviceId, 128) &&
+             isNonEmptyString(data.action, 200) &&
+             isNonEmptyString(data.sourceCitation, 500) &&
+             (isValidYmdDate(data.verifiedDate) || isValidTimestampField(data.verifiedDate)) &&
+             isValidTimestampField(data.createdAt);
+    }
+
+    // ===============================================================
+    // Collection Security Rules
+    // ===============================================================
+
+    // 1. User Profiles — Citizen PII protected (Act 843); blocks self-escalation
+    match /users/{uid} {
+      allow read: if isOwner(uid) || isStaff();
+
+      allow create: if isOwner(uid) &&
+                       uidUnchanged() &&
+                       isValidUser(request.resource.data, uid) &&
+                       request.resource.data.uid == uid &&
+                       request.resource.data.role == 'citizen';
+
+      allow update: if isSignedIn() &&
+                       uidNotModified() &&
+                       noExistingFieldsRemoved() &&
+                       isValidUser(request.resource.data, uid) &&
+                       (
+                         (isOwner(uid) && unchanged(['id', 'uid', 'role', 'createdAt'])) ||
+                         (isAdmin() && unchanged(['id', 'uid', 'createdAt']))
+                       );
+
+      allow delete: if false;
+    }
+
+    // 2. Public Service Guides — Publish ONLY Verified Content Gate
+    match /services/{serviceId} {
+      allow read: if isStaff() ||
+                     (resource.data.isPublished == true &&
+                      resource.data.verificationStatus == 'VERIFIED');
+
+      allow create: if isValidServiceGuide(request.resource.data, serviceId) &&
+                       isAuthorizedServiceWrite(request.resource.data);
+
+      allow update: if noExistingFieldsRemoved() &&
+                       unchanged(['id', 'createdAt']) &&
+                       isValidServiceGuide(request.resource.data, serviceId) &&
+                       isAuthorizedServiceWrite(request.resource.data);
+
+      allow delete: if false;
+    }
+
+    // 3. Statutory Service Fee Schedules — Public read; Reviewer/Admin integer-pesewa write
+    match /service_fees/{feeId} {
+      allow read: if true;
+
+      allow create: if isReviewerOrAdmin() &&
+                       isValidServiceFee(request.resource.data, feeId) &&
+                       request.resource.data.feePesewas is int &&
+                       request.resource.data.feePesewas >= 0 &&
+                       request.resource.data.isFeeVerified is bool;
+
+      allow update: if isReviewerOrAdmin() &&
+                       noExistingFieldsRemoved() &&
+                       unchanged(['id', 'serviceId', 'createdAt']) &&
+                       isValidServiceFee(request.resource.data, feeId) &&
+                       request.resource.data.feePesewas is int &&
+                       request.resource.data.feePesewas >= 0 &&
+                       request.resource.data.isFeeVerified is bool;
+
+      allow delete: if false;
+    }
+
+    // 4. Verified Regional Service Offices — Public read; Reviewer/Admin write
+    match /service_offices/{officeId} {
+      allow read: if true;
+
+      allow create: if isReviewerOrAdmin() &&
+                       isValidServiceOffice(request.resource.data, officeId) &&
+                       request.resource.data.isOfficeVerified is bool;
+
+      allow update: if isReviewerOrAdmin() &&
+                       noExistingFieldsRemoved() &&
+                       unchanged(['id', 'serviceId', 'createdAt']) &&
+                       isValidServiceOffice(request.resource.data, officeId) &&
+                       request.resource.data.isOfficeVerified is bool;
+
+      allow delete: if false;
+    }
+
+    // 5. Private Citizen Readiness Checklists — Strictly isolated to owner (`{uid}_{serviceId}`)
+    match /saved_checklists/{checklistId} {
+      allow get: if isSignedIn() &&
+                    (resource == null
+                      ? checklistId.matches('^' + request.auth.uid + '_.*')
+                      : resource.data.uid == request.auth.uid);
+
+      allow list: if isSignedIn() && resource.data.uid == request.auth.uid;
+
+      allow create: if isSignedIn() &&
+                       uidUnchanged() &&
+                       request.resource.data.uid == request.auth.uid &&
+                       checklistId == request.auth.uid + '_' + request.resource.data.serviceId &&
+                       isValidSavedChecklist(request.resource.data, checklistId);
+
+      allow update: if isDocOwner() &&
+                       uidNotModified() &&
+                       noExistingFieldsRemoved() &&
+                       unchanged(['id', 'uid', 'serviceId', 'createdAt']) &&
+                       request.resource.data.uid == request.auth.uid &&
+                       checklistId == request.auth.uid + '_' + request.resource.data.serviceId &&
+                       isValidSavedChecklist(request.resource.data, checklistId);
+
+      allow delete: if isDocOwner();
+    }
+
+    // 6. Citizen Change Suggestions — Citizen OPEN submit; Staff status review
+    match /change_suggestions/{suggestionId} {
+      allow read: if isStaff() ||
+                     (isSignedIn() && resource.data.submitterUid == request.auth.uid);
+
+      allow create: if isSignedIn() &&
+                       request.resource.data.submitterUid == request.auth.uid &&
+                       request.resource.data.status == 'OPEN' &&
+                       isValidChangeSuggestion(request.resource.data, suggestionId);
+
+      allow update: if isStaff() &&
+                       noExistingFieldsRemoved() &&
+                       unchanged([
+                         'id', 'serviceId', 'submitterUid',
+                         'note', 'officialReferenceUrl', 'createdAt'
+                       ]) &&
+                       isValidChangeSuggestion(request.resource.data, suggestionId);
+
+      allow delete: if false;
+    }
+
+    // 7. Verification Audit Logs — Public transparent read; Append-only Reviewer/Admin write
+    match /verification_logs/{logId} {
+      allow read: if true;
+
+      allow create: if isReviewerOrAdmin() &&
+                       request.resource.data.actorUid == request.auth.uid &&
+                       isValidVerificationLog(request.resource.data, logId);
+
+      allow update, delete: if false;
+    }
+
+    // 8. Default Deny Catch-All
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
