@@ -1,0 +1,729 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — RentRight GH (App #04)
+// ===============================================================
+//
+// Ghana Context & Core Invariants:
+// - All monetary amounts (`monthlyAskPesewas`, `agreedMonthlyRentPesewas`,
+//   `securityDepositPesewas`, `amountPesewas`, `estimatedCostPesewas`) are stored
+//   strictly as integer pesewas (`is int`, 1 GHS = 100 pesewas).
+// - Rent coverage end dates and arrears are computed deterministically from
+//   `tenancy.startDate`, `tenancy.agreedMonthlyRentPesewas`, and dated
+//   `rent_payments` records — never stored as mutable coverage totals.
+// - Strict Tri-Party Privacy (Ghana Data Protection Act, 2012 — Act 843):
+//   `tenancies`, `rent_payments`, `maintenance_requests`, and `rent_reminders`
+//   are accessible ONLY to `landlordUid`, `tenantUid`, and (when non-empty)
+//   `managerUid` named on that tenancy. Unrelated users, anonymous visitors,
+//   `moderator`s, and platform `admin`s are strictly denied access.
+// - Informational Only: `informational_guides` must always have `isLegalAdvice == false`.
+//
+// 1. Collection: users/{uid}
+//    Fields:
+//      - uid: string (required, immutable, == uid)
+//      - displayName: string (required, 2..100 chars)
+//      - email: string (required, valid email, <= 254 chars)
+//      - role: 'tenant' | 'landlord' | 'property_manager' | 'moderator' | 'admin'
+//              (required; self-create restricted to 'tenant' | 'landlord' | 'property_manager';
+//               immutable for owner, admin-only role updates)
+//      - city: string (required, 1..100 chars)
+//      - createdAt: timestamp | ISO string (required, immutable)
+//      - updatedAt: timestamp | ISO string (optional)
+//
+// 2. Collection: properties/{propertyId}
+//    Fields:
+//      - id: string (optional, immutable if present, == propertyId)
+//      - ownerUid: string (required, immutable, == request.auth.uid on create)
+//      - managerUid: string (required, 0..128 chars; "" if none)
+//      - title: string (required, 1..200 chars)
+//      - neighbourhood: string (required, 1..150 chars)
+//      - city: string (required, 1..100 chars)
+//      - landmarkDirections: string (required, 0..500 chars)
+//      - unitCount: int (required, >= 1, <= 10000)
+//      - monthlyAskPesewas: int (required, > 0)
+//      - isPublicListing: bool (required)
+//      - moderationStatus: 'APPROVED' | 'PENDING' | 'ARCHIVED' (required)
+//      - createdAt: timestamp | ISO string (required, immutable)
+//      - updatedAt: timestamp | ISO string (optional)
+//
+// 3. Collection: tenancies/{tenancyId} (Strict Tri-Party Privacy)
+//    Fields:
+//      - id: string (optional, immutable if present, == tenancyId)
+//      - propertyId: string (required, immutable, 1..128 chars)
+//      - propertyTitle: string (required, 1..200 chars)
+//      - unitLabel: string (required, 1..120 chars)
+//      - landlordUid: string (required, immutable, 1..128 chars)
+//      - landlordName: string (required, 1..120 chars)
+//      - tenantUid: string (required, immutable, 1..128 chars)
+//      - tenantName: string (required, 1..120 chars)
+//      - managerUid: string (required, 0..128 chars; "" if none)
+//      - managerName: string (required, 0..120 chars)
+//      - startDate: string (required, immutable, YYYY-MM-DD)
+//      - agreedMonthlyRentPesewas: int (required, immutable, > 0)
+//      - advanceMonthsAgreed: int (required, 1..60)
+//      - securityDepositPesewas: int (required, >= 0)
+//      - keyTermsSummary: string (required, 0..2000 chars)
+//      - status: 'ACTIVE' | 'ENDED' (required)
+//      - createdAt: timestamp | ISO string (required, immutable)
+//      - updatedAt: timestamp | ISO string (optional)
+//
+// 4. Collection: rent_payments/{paymentId} (Strict Tri-Party Privacy, Immutable Core Ledger)
+//    Fields:
+//      - id: string (optional, immutable if present, == paymentId)
+//      - tenancyId: string (required, immutable, must exist in tenancies)
+//      - landlordUid: string (required, immutable, must match parent tenancy)
+//      - tenantUid: string (required, immutable, must match parent tenancy)
+//      - managerUid: string (required, immutable, must match parent tenancy)
+//      - amountPesewas: int (required, immutable, > 0)
+//      - paymentDate: string (required, immutable, YYYY-MM-DD)
+//      - channel: 'MOMO' | 'BANK_TRANSFER' | 'CASH' (required, immutable)
+//      - receiptReference: string (required, immutable, 0..160 chars)
+//      - recordedByUid: string (required, immutable, == request.auth.uid on create)
+//      - verifiedByCounterparty: bool (required)
+//      - note: string (required, 0..1000 chars)
+//      - createdAt: timestamp | ISO string (required, immutable)
+//      - updatedAt: timestamp | ISO string (optional)
+//
+// 5. Collection: maintenance_requests/{requestId} (Strict Tri-Party Privacy)
+//    Fields:
+//      - id: string (optional, immutable if present, == requestId)
+//      - tenancyId: string (required, immutable, must exist in tenancies)
+//      - propertyTitle: string (optional/bounded, <= 200 chars)
+//      - unitLabel: string (optional/bounded, <= 120 chars)
+//      - landlordUid: string (required, immutable, must match parent tenancy)
+//      - tenantUid: string (required, immutable, must match parent tenancy)
+//      - managerUid: string (required, immutable, must match parent tenancy)
+//      - title: string (required, 1..200 chars)
+//      - category: 'PLUMBING' | 'ELECTRICAL' | 'ROOFING' | 'SECURITY' | 'GENERAL' (required)
+//      - urgency: 'LOW' | 'MEDIUM' | 'URGENT' (required)
+//      - description: string (required, 0..2000 chars)
+//      - photoReferenceUrl: string (optional, "" or https:// URL <= 500 chars)
+//      - estimatedCostPesewas: int (required, >= 0)
+//      - status: 'OPEN' | 'ACKNOWLEDGED' | 'IN_PROGRESS' | 'RESOLVED' | 'CLOSED' (required)
+//      - statusHistory: list of status events (optional, <= 100 items)
+//      - createdByUid: string (required, immutable, == request.auth.uid on create)
+//      - createdAt: timestamp | ISO string (required, immutable)
+//      - updatedAt: timestamp | ISO string (optional)
+//
+// 6. Collection: rent_reminders/{reminderId} (Strict Tri-Party Privacy)
+//    Fields:
+//      - id: string (optional, immutable if present, == reminderId)
+//      - tenancyId: string (required, immutable, must exist in tenancies)
+//      - landlordUid: string (required, immutable, must match parent tenancy)
+//      - tenantUid: string (required, immutable, must match parent tenancy)
+//      - managerUid: string (required, immutable, must match parent tenancy)
+//      - triggerDaysBeforeExpiry: int (required, 7..180)
+//      - channelNote: string (required, 0..500 chars)
+//      - acknowledgedByTenant: bool (required)
+//      - createdAt: timestamp | ISO string (required, immutable)
+//      - updatedAt: timestamp | ISO string (optional)
+//
+// 7. Collection: informational_guides/{guideId}
+//    Fields:
+//      - id: string (optional, immutable if present, == guideId)
+//      - title: string (required, 1..200 chars)
+//      - category: 'INSPECTION' | 'RECEIPTS' | 'RENT_ACT_INFO' | 'RENEWAL' (required)
+//      - summary: string (required, 1..1500 chars)
+//      - checklistPoints: list<string> (required, 1..25 items, each 1..500 chars)
+//      - isLegalAdvice: bool (required, MUST be false)
+//      - updatedAt: timestamp | ISO string (required)
+//      - createdAt: timestamp | ISO string (optional, immutable if present)
+//
+// 8. Collection: moderation_logs/{logId} (Append-Only Audit Log)
+//    Fields:
+//      - id: string (optional, == logId)
+//      - actorUid: string (required, == request.auth.uid)
+//      - targetType: 'PROPERTY' | 'GUIDE' (required)
+//      - targetId: string (required, 1..128 chars)
+//      - action: string (required, 1..120 chars)
+//      - reason: string (required, 1..1000 chars)
+//      - createdAt: timestamp | ISO string (required)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Authentication, Role & Tri-Party Isolation Helpers
+    // ===============================================================
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAuthenticated() {
+      return isSignedIn();
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function hasTokenRole(roles) {
+      return isSignedIn() &&
+             ('role' in request.auth.token) &&
+             (request.auth.token.role in roles);
+    }
+
+    function hasUserDocRole(roles) {
+      let userPath = /databases/$(database)/documents/users/$(request.auth.uid);
+      return isSignedIn() &&
+             exists(userPath) &&
+             (get(userPath).data.role in roles);
+    }
+
+    function isAdmin() {
+      return hasTokenRole(['admin']) || hasUserDocRole(['admin']);
+    }
+
+    function isModeratorOrAdmin() {
+      return hasTokenRole(['moderator', 'admin']) ||
+             hasUserDocRole(['moderator', 'admin']);
+    }
+
+    // Strict Tri-Party Tenancy Privacy:
+    // ONLY landlordUid, tenantUid, or a non-empty assigned managerUid on the document
+    // may read or write tenancy-scoped data. Unrelated users, moderators, and admins
+    // who are NOT named on the tenancy are strictly denied.
+    function isTenancyParticipantData(data) {
+      return isSignedIn() && (
+        request.auth.uid == data.landlordUid ||
+        request.auth.uid == data.tenantUid ||
+        (data.managerUid is string &&
+         data.managerUid.size() > 0 &&
+         request.auth.uid == data.managerUid)
+      );
+    }
+
+    // Verifies that child tenancy records (`rent_payments`, `maintenance_requests`,
+    // `rent_reminders`) reference an existing `tenancies/{tenancyId}` document and copy
+    // `landlordUid`, `tenantUid`, and `managerUid` verbatim — preventing participant spoofing.
+    function matchesParentTenancy(data) {
+      let tenancyPath = /databases/$(database)/documents/tenancies/$(data.tenancyId);
+      return data.tenancyId is string &&
+             data.tenancyId.size() >= 1 &&
+             data.tenancyId.size() <= 128 &&
+             exists(tenancyPath) &&
+             get(tenancyPath).data.landlordUid == data.landlordUid &&
+             get(tenancyPath).data.tenantUid == data.tenantUid &&
+             get(tenancyPath).data.managerUid == data.managerUid;
+    }
+
+    // ===============================================================
+    // Common Schema, Type, Immutability & Size Helpers
+    // ===============================================================
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function unchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return unchanged(fields);
+    }
+
+    function noExistingFieldsRemoved() {
+      return request.resource.data.keys().hasAll(resource.data.keys());
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+             request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+             request.resource.data.uid == resource.data.uid;
+    }
+
+    function isOptionalMatchingId(data, docId) {
+      return !('id' in data) ||
+             (data.id is string && data.id == docId && data.id.size() >= 1 && data.id.size() <= 128);
+    }
+
+    function isNonEmptyString(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    function isBoundedString(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+             email.size() >= 3 &&
+             email.size() <= 254 &&
+             email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidYmdDate(val) {
+      return val is string &&
+             val.size() == 10 &&
+             val.matches("^\\d{4}-\\d{2}-\\d{2}$");
+    }
+
+    function isValidTimestampField(val) {
+      return val is timestamp ||
+             (val is string &&
+              val.size() >= 10 &&
+              val.size() <= 40 &&
+              val.matches("^\\d{4}-\\d{2}-\\d{2}.*$"));
+    }
+
+    function isOptionalTimestampField(data, field) {
+      return !(field in data) || isValidTimestampField(data[field]);
+    }
+
+    function isPositivePesewas(val) {
+      return val is int && val > 0 && val <= 100000000000;
+    }
+
+    function isNonNegativePesewas(val) {
+      return val is int && val >= 0 && val <= 100000000000;
+    }
+
+    function isValidOptionalHttpsUrl(data, field, maxLen) {
+      return !(field in data) ||
+             (data[field] is string &&
+              data[field].size() <= maxLen &&
+              (data[field].size() == 0 || data[field].matches("^https://.*")));
+    }
+
+    function isValidStatusEvent(ev) {
+      return ev is map &&
+             ev.keys().hasAll(['status', 'actorUid', 'timestamp', 'note']) &&
+             ev.keys().hasOnly(['status', 'actorUid', 'timestamp', 'note']) &&
+             ev.status in ['OPEN', 'ACKNOWLEDGED', 'IN_PROGRESS', 'RESOLVED', 'CLOSED'] &&
+             isNonEmptyString(ev.actorUid, 128) &&
+             isValidTimestampField(ev.timestamp) &&
+             isBoundedString(ev.note, 500);
+    }
+
+    function isValidStatusHistory(data) {
+      return !('statusHistory' in data) ||
+             (data.statusHistory is list &&
+              data.statusHistory.size() <= 100 &&
+              (data.statusHistory.size() == 0 ||
+               (isValidStatusEvent(data.statusHistory[0]) &&
+                isValidStatusEvent(data.statusHistory[data.statusHistory.size() - 1]))));
+    }
+
+    function isValidMaintenanceTransition(prevStatus, nextStatus) {
+      return prevStatus == nextStatus ||
+             (prevStatus == 'OPEN' && nextStatus in ['ACKNOWLEDGED', 'IN_PROGRESS', 'RESOLVED', 'CLOSED']) ||
+             (prevStatus == 'ACKNOWLEDGED' && nextStatus in ['IN_PROGRESS', 'RESOLVED', 'CLOSED']) ||
+             (prevStatus == 'IN_PROGRESS' && nextStatus in ['RESOLVED', 'CLOSED']) ||
+             (prevStatus == 'RESOLVED' && nextStatus in ['CLOSED', 'IN_PROGRESS']);
+    }
+
+    function isValidChecklistPoints(points) {
+      return points is list &&
+             points.size() >= 1 &&
+             points.size() <= 25 &&
+             isNonEmptyString(points[0], 500) &&
+             isNonEmptyString(points[points.size() - 1], 500);
+    }
+
+    // ===============================================================
+    // Domain Validators (Called on BOTH create and update)
+    // ===============================================================
+
+    function isValidUser(data, uid) {
+      return hasRequiredFields(['uid', 'displayName', 'email', 'role', 'city', 'createdAt']) &&
+             hasOnlyAllowedFields([
+               'uid', 'displayName', 'email', 'role', 'city', 'createdAt', 'updatedAt'
+             ]) &&
+             data.uid == uid &&
+             isNonEmptyString(data.uid, 128) &&
+             data.displayName is string &&
+             data.displayName.size() >= 2 &&
+             data.displayName.size() <= 100 &&
+             isValidEmail(data.email) &&
+             data.role in ['tenant', 'landlord', 'property_manager', 'moderator', 'admin'] &&
+             isNonEmptyString(data.city, 100) &&
+             isValidTimestampField(data.createdAt) &&
+             isOptionalTimestampField(data, 'updatedAt');
+    }
+
+    function isValidProperty(data, propertyId) {
+      return hasRequiredFields([
+               'ownerUid', 'managerUid', 'title', 'neighbourhood', 'city',
+               'landmarkDirections', 'unitCount', 'monthlyAskPesewas',
+               'isPublicListing', 'moderationStatus', 'createdAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'ownerUid', 'managerUid', 'title', 'neighbourhood', 'city',
+               'landmarkDirections', 'unitCount', 'monthlyAskPesewas',
+               'isPublicListing', 'moderationStatus', 'createdAt', 'updatedAt'
+             ]) &&
+             isOptionalMatchingId(data, propertyId) &&
+             isNonEmptyString(data.ownerUid, 128) &&
+             isBoundedString(data.managerUid, 128) &&
+             isNonEmptyString(data.title, 200) &&
+             isNonEmptyString(data.neighbourhood, 150) &&
+             isNonEmptyString(data.city, 100) &&
+             isBoundedString(data.landmarkDirections, 500) &&
+             data.unitCount is int &&
+             data.unitCount >= 1 &&
+             data.unitCount <= 10000 &&
+             isPositivePesewas(data.monthlyAskPesewas) &&
+             data.isPublicListing is bool &&
+             data.moderationStatus in ['APPROVED', 'PENDING', 'ARCHIVED'] &&
+             isValidTimestampField(data.createdAt) &&
+             isOptionalTimestampField(data, 'updatedAt');
+    }
+
+    function isValidTenancy(data, tenancyId) {
+      return hasRequiredFields([
+               'propertyId', 'propertyTitle', 'unitLabel',
+               'landlordUid', 'landlordName', 'tenantUid', 'tenantName',
+               'managerUid', 'managerName', 'startDate',
+               'agreedMonthlyRentPesewas', 'advanceMonthsAgreed',
+               'securityDepositPesewas', 'keyTermsSummary', 'status', 'createdAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'propertyId', 'propertyTitle', 'unitLabel',
+               'landlordUid', 'landlordName', 'tenantUid', 'tenantName',
+               'managerUid', 'managerName', 'startDate',
+               'agreedMonthlyRentPesewas', 'advanceMonthsAgreed',
+               'securityDepositPesewas', 'keyTermsSummary', 'status',
+               'createdAt', 'updatedAt'
+             ]) &&
+             isOptionalMatchingId(data, tenancyId) &&
+             isNonEmptyString(data.propertyId, 128) &&
+             isNonEmptyString(data.propertyTitle, 200) &&
+             isNonEmptyString(data.unitLabel, 120) &&
+             isNonEmptyString(data.landlordUid, 128) &&
+             isNonEmptyString(data.landlordName, 120) &&
+             isNonEmptyString(data.tenantUid, 128) &&
+             isNonEmptyString(data.tenantName, 120) &&
+             isBoundedString(data.managerUid, 128) &&
+             isBoundedString(data.managerName, 120) &&
+             isValidYmdDate(data.startDate) &&
+             isPositivePesewas(data.agreedMonthlyRentPesewas) &&
+             data.advanceMonthsAgreed is int &&
+             data.advanceMonthsAgreed >= 1 &&
+             data.advanceMonthsAgreed <= 60 &&
+             isNonNegativePesewas(data.securityDepositPesewas) &&
+             isBoundedString(data.keyTermsSummary, 2000) &&
+             data.status in ['ACTIVE', 'ENDED'] &&
+             isValidTimestampField(data.createdAt) &&
+             isOptionalTimestampField(data, 'updatedAt');
+    }
+
+    function isValidRentPayment(data, paymentId) {
+      return hasRequiredFields([
+               'tenancyId', 'landlordUid', 'tenantUid', 'managerUid',
+               'amountPesewas', 'paymentDate', 'channel', 'receiptReference',
+               'recordedByUid', 'verifiedByCounterparty', 'note', 'createdAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'tenancyId', 'landlordUid', 'tenantUid', 'managerUid',
+               'amountPesewas', 'paymentDate', 'channel', 'receiptReference',
+               'recordedByUid', 'verifiedByCounterparty', 'note',
+               'createdAt', 'updatedAt'
+             ]) &&
+             isOptionalMatchingId(data, paymentId) &&
+             isNonEmptyString(data.tenancyId, 128) &&
+             isNonEmptyString(data.landlordUid, 128) &&
+             isNonEmptyString(data.tenantUid, 128) &&
+             isBoundedString(data.managerUid, 128) &&
+             isPositivePesewas(data.amountPesewas) &&
+             isValidYmdDate(data.paymentDate) &&
+             data.channel in ['MOMO', 'BANK_TRANSFER', 'CASH'] &&
+             isBoundedString(data.receiptReference, 160) &&
+             isNonEmptyString(data.recordedByUid, 128) &&
+             data.verifiedByCounterparty is bool &&
+             isBoundedString(data.note, 1000) &&
+             isValidTimestampField(data.createdAt) &&
+             isOptionalTimestampField(data, 'updatedAt');
+    }
+
+    function isValidMaintenanceRequest(data, requestId) {
+      return hasRequiredFields([
+               'tenancyId', 'landlordUid', 'tenantUid', 'managerUid',
+               'title', 'category', 'urgency', 'description',
+               'estimatedCostPesewas', 'status', 'createdByUid', 'createdAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'tenancyId', 'propertyTitle', 'unitLabel',
+               'landlordUid', 'tenantUid', 'managerUid',
+               'title', 'category', 'urgency', 'description',
+               'photoReferenceUrl', 'estimatedCostPesewas',
+               'status', 'statusHistory', 'createdByUid',
+               'createdAt', 'updatedAt'
+             ]) &&
+             isOptionalMatchingId(data, requestId) &&
+             isNonEmptyString(data.tenancyId, 128) &&
+             (!('propertyTitle' in data) || isBoundedString(data.propertyTitle, 200)) &&
+             (!('unitLabel' in data) || isBoundedString(data.unitLabel, 120)) &&
+             isNonEmptyString(data.landlordUid, 128) &&
+             isNonEmptyString(data.tenantUid, 128) &&
+             isBoundedString(data.managerUid, 128) &&
+             isNonEmptyString(data.title, 200) &&
+             data.category in ['PLUMBING', 'ELECTRICAL', 'ROOFING', 'SECURITY', 'GENERAL'] &&
+             data.urgency in ['LOW', 'MEDIUM', 'URGENT'] &&
+             isBoundedString(data.description, 2000) &&
+             isValidOptionalHttpsUrl(data, 'photoReferenceUrl', 500) &&
+             isNonNegativePesewas(data.estimatedCostPesewas) &&
+             data.status in ['OPEN', 'ACKNOWLEDGED', 'IN_PROGRESS', 'RESOLVED', 'CLOSED'] &&
+             isValidStatusHistory(data) &&
+             isNonEmptyString(data.createdByUid, 128) &&
+             isValidTimestampField(data.createdAt) &&
+             isOptionalTimestampField(data, 'updatedAt');
+    }
+
+    function isValidRentReminder(data, reminderId) {
+      return hasRequiredFields([
+               'tenancyId', 'landlordUid', 'tenantUid', 'managerUid',
+               'triggerDaysBeforeExpiry', 'channelNote',
+               'acknowledgedByTenant', 'createdAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'tenancyId', 'landlordUid', 'tenantUid', 'managerUid',
+               'triggerDaysBeforeExpiry', 'channelNote',
+               'acknowledgedByTenant', 'createdAt', 'updatedAt'
+             ]) &&
+             isOptionalMatchingId(data, reminderId) &&
+             isNonEmptyString(data.tenancyId, 128) &&
+             isNonEmptyString(data.landlordUid, 128) &&
+             isNonEmptyString(data.tenantUid, 128) &&
+             isBoundedString(data.managerUid, 128) &&
+             data.triggerDaysBeforeExpiry is int &&
+             data.triggerDaysBeforeExpiry >= 7 &&
+             data.triggerDaysBeforeExpiry <= 180 &&
+             isBoundedString(data.channelNote, 500) &&
+             data.acknowledgedByTenant is bool &&
+             isValidTimestampField(data.createdAt) &&
+             isOptionalTimestampField(data, 'updatedAt');
+    }
+
+    function isValidInformationalGuide(data, guideId) {
+      return hasRequiredFields([
+               'title', 'category', 'summary',
+               'checklistPoints', 'isLegalAdvice', 'updatedAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'title', 'category', 'summary',
+               'checklistPoints', 'isLegalAdvice', 'updatedAt', 'createdAt'
+             ]) &&
+             isOptionalMatchingId(data, guideId) &&
+             isNonEmptyString(data.title, 200) &&
+             data.category in ['INSPECTION', 'RECEIPTS', 'RENT_ACT_INFO', 'RENEWAL'] &&
+             isNonEmptyString(data.summary, 1500) &&
+             isValidChecklistPoints(data.checklistPoints) &&
+             data.isLegalAdvice is bool &&
+             data.isLegalAdvice == false &&
+             isValidTimestampField(data.updatedAt) &&
+             isOptionalTimestampField(data, 'createdAt');
+    }
+
+    function isValidModerationLog(data, logId) {
+      return hasRequiredFields([
+               'actorUid', 'targetType', 'targetId',
+               'action', 'reason', 'createdAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'actorUid', 'targetType', 'targetId',
+               'action', 'reason', 'createdAt'
+             ]) &&
+             isOptionalMatchingId(data, logId) &&
+             isNonEmptyString(data.actorUid, 128) &&
+             data.targetType in ['PROPERTY', 'GUIDE'] &&
+             isNonEmptyString(data.targetId, 128) &&
+             isNonEmptyString(data.action, 120) &&
+             isNonEmptyString(data.reason, 1000) &&
+             isValidTimestampField(data.createdAt);
+    }
+
+    // ===============================================================
+    // Collection Match Rules
+    // ===============================================================
+
+    // 1. User Profiles — PII protected (owner or moderator/admin read; no self-escalation)
+    match /users/{uid} {
+      allow read: if isOwner(uid) || isModeratorOrAdmin();
+
+      allow create: if isOwner(uid) &&
+                       uidUnchanged() &&
+                       request.resource.data.uid == uid &&
+                       request.resource.data.role in ['tenant', 'landlord', 'property_manager'] &&
+                       isValidUser(request.resource.data, uid);
+
+      allow update: if isSignedIn() &&
+                       uidNotModified() &&
+                       noExistingFieldsRemoved() &&
+                       isValidUser(request.resource.data, uid) &&
+                       (
+                         (isOwner(uid) && unchanged(['uid', 'role', 'createdAt'])) ||
+                         (isAdmin() && unchanged(['uid', 'createdAt']))
+                       );
+
+      allow delete: if false;
+    }
+
+    // 2. Property Directory Listings — Public read only when approved & public
+    match /properties/{propertyId} {
+      allow read: if (resource.data.isPublicListing == true &&
+                      resource.data.moderationStatus == 'APPROVED') ||
+                     (isSignedIn() && (
+                       request.auth.uid == resource.data.ownerUid ||
+                       (resource.data.managerUid is string &&
+                        resource.data.managerUid.size() > 0 &&
+                        request.auth.uid == resource.data.managerUid) ||
+                       isModeratorOrAdmin()
+                     ));
+
+      allow create: if isSignedIn() &&
+                       request.resource.data.ownerUid == request.auth.uid &&
+                       isValidProperty(request.resource.data, propertyId);
+
+      allow update: if isSignedIn() &&
+                       noExistingFieldsRemoved() &&
+                       isValidProperty(request.resource.data, propertyId) &&
+                       unchanged(['id', 'ownerUid', 'createdAt']) &&
+                       (
+                         request.auth.uid == resource.data.ownerUid ||
+                         (resource.data.managerUid is string &&
+                          resource.data.managerUid.size() > 0 &&
+                          request.auth.uid == resource.data.managerUid &&
+                          unchanged(['managerUid'])) ||
+                         (isModeratorOrAdmin() &&
+                          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                            'moderationStatus', 'isPublicListing', 'updatedAt'
+                          ]))
+                       );
+
+      allow delete: if false;
+    }
+
+    // 3. Tenancies — Strict Tri-Party Privacy (even moderator/admin denied unless named party)
+    match /tenancies/{tenancyId} {
+      allow read: if isTenancyParticipantData(resource.data);
+
+      allow create: if isTenancyParticipantData(request.resource.data) &&
+                       (
+                         request.auth.uid == request.resource.data.landlordUid ||
+                         (request.resource.data.managerUid is string &&
+                          request.resource.data.managerUid.size() > 0 &&
+                          request.auth.uid == request.resource.data.managerUid)
+                       ) &&
+                       isValidTenancy(request.resource.data, tenancyId);
+
+      allow update: if isTenancyParticipantData(resource.data) &&
+                       isTenancyParticipantData(request.resource.data) &&
+                       noExistingFieldsRemoved() &&
+                       unchanged([
+                         'id', 'propertyId', 'landlordUid', 'tenantUid',
+                         'startDate', 'agreedMonthlyRentPesewas', 'createdAt'
+                       ]) &&
+                       (request.auth.uid == resource.data.landlordUid ||
+                        unchanged(['managerUid'])) &&
+                       isValidTenancy(request.resource.data, tenancyId);
+
+      allow delete: if false;
+    }
+
+    // 4. Dated Rent Payment Ledger — Strict Tri-Party Privacy + Parent Binding + Immutable Money/Date
+    match /rent_payments/{paymentId} {
+      allow read: if isTenancyParticipantData(resource.data);
+
+      allow create: if isTenancyParticipantData(request.resource.data) &&
+                       request.resource.data.recordedByUid == request.auth.uid &&
+                       isValidRentPayment(request.resource.data, paymentId) &&
+                       matchesParentTenancy(request.resource.data);
+
+      allow update: if isTenancyParticipantData(resource.data) &&
+                       noExistingFieldsRemoved() &&
+                       unchanged([
+                         'id', 'tenancyId', 'landlordUid', 'tenantUid', 'managerUid',
+                         'amountPesewas', 'paymentDate', 'channel',
+                         'receiptReference', 'recordedByUid', 'createdAt'
+                       ]) &&
+                       isValidRentPayment(request.resource.data, paymentId);
+
+      allow delete: if false;
+    }
+
+    // 5. Maintenance Requests — Strict Tri-Party Privacy + Parent Binding + Valid Status Workflow
+    match /maintenance_requests/{requestId} {
+      allow read: if isTenancyParticipantData(resource.data);
+
+      allow create: if isTenancyParticipantData(request.resource.data) &&
+                       request.resource.data.createdByUid == request.auth.uid &&
+                       isValidMaintenanceRequest(request.resource.data, requestId) &&
+                       matchesParentTenancy(request.resource.data);
+
+      allow update: if isTenancyParticipantData(resource.data) &&
+                       noExistingFieldsRemoved() &&
+                       unchanged([
+                         'id', 'tenancyId', 'landlordUid', 'tenantUid',
+                         'managerUid', 'createdByUid', 'createdAt'
+                       ]) &&
+                       isValidMaintenanceTransition(resource.data.status, request.resource.data.status) &&
+                       isValidMaintenanceRequest(request.resource.data, requestId);
+
+      allow delete: if false;
+    }
+
+    // 6. Rent Expiry Reminders — Strict Tri-Party Privacy + Parent Binding
+    match /rent_reminders/{reminderId} {
+      allow read: if isTenancyParticipantData(resource.data);
+
+      allow create: if isTenancyParticipantData(request.resource.data) &&
+                       isValidRentReminder(request.resource.data, reminderId) &&
+                       matchesParentTenancy(request.resource.data);
+
+      allow update: if isTenancyParticipantData(resource.data) &&
+                       noExistingFieldsRemoved() &&
+                       unchanged([
+                         'id', 'tenancyId', 'landlordUid', 'tenantUid',
+                         'managerUid', 'createdAt'
+                       ]) &&
+                       isValidRentReminder(request.resource.data, reminderId);
+
+      allow delete: if false;
+    }
+
+    // 7. Civic Informational Guides — Public non-legal-advice checklists; Moderator/Admin write
+    match /informational_guides/{guideId} {
+      allow read: if true;
+
+      allow create: if isModeratorOrAdmin() &&
+                       request.resource.data.isLegalAdvice == false &&
+                       isValidInformationalGuide(request.resource.data, guideId);
+
+      allow update: if isModeratorOrAdmin() &&
+                       noExistingFieldsRemoved() &&
+                       unchanged(['id', 'createdAt']) &&
+                       request.resource.data.isLegalAdvice == false &&
+                       isValidInformationalGuide(request.resource.data, guideId);
+
+      allow delete: if false;
+    }
+
+    // 8. Directory & Guide Moderation Audit Logs — Moderator/Admin read & append-only create
+    match /moderation_logs/{logId} {
+      allow read: if isModeratorOrAdmin();
+
+      allow create: if isModeratorOrAdmin() &&
+                       request.resource.data.actorUid == request.auth.uid &&
+                       isValidModerationLog(request.resource.data, logId);
+
+      allow update, delete: if false;
+    }
+
+    // Default Deny Catch-All
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
