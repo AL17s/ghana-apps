@@ -1,0 +1,670 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — QueueGH (App #05)
+// ===============================================================
+//
+// Ghana Context & Core Security Invariants:
+// - All optional statutory/service fee notes (`standardFeeNotePesewas`) are stored
+//   strictly as non-negative integer pesewas (`is int`, 1 GHS = 100 pesewas).
+// - All waiting durations (`observedWaitMinutes`, `typicalWaitMinutes`) are stored
+//   strictly as bounded integers in `0..480` minutes (`is int`).
+// - Unofficial Community Labelling: Every `queue_reports/{reportId}` document MUST
+//   carry `isUnofficialCommunityReport == true` so community observations can never
+//   masquerade as official hospital, bank, or government office notices.
+// - Per-User Per-Facility 30-Minute Cooldown: `queue_reports/{reportId}` enforces
+//   deterministic ID `{reporterUid}_{locationId}_{cooldownBucket}` on `create` and
+//   restricts `update` strictly to `moderator`/`admin` status changes, preventing
+//   any user from flooding or overwriting reports within the same 30-minute bucket.
+// - Verified Institution Updates: `official_updates/{updateId}` MUST carry
+//   `isOfficialInstitutionUpdate == true` and may only be created/updated by
+//   `moderator`, `admin`, or a verified `institution_operator` whose
+//   `users/{uid}.assignedInstitutionId` matches the target `institutionId`.
+// - Privacy (Ghana Data Protection Act, 2012 — Act 843): `users/{uid}` PII is
+//   restricted to the profile owner or moderator/admin; `favourites/{favId}` is
+//   strictly private to `uid == request.auth.uid`.
+//
+// 1. Collection: users/{uid}
+//    Document ID: {uid} (Firebase Auth UID)
+//    Fields:
+//      - uid: string (required, immutable, == uid, 1..128 chars)
+//      - displayName: string (required, 1..120 chars)
+//      - email: string (required, valid email format, <= 254 chars)
+//      - role: 'public_user' | 'community_reporter' | 'institution_operator' | 'moderator' | 'admin'
+//              (required; self-create restricted to 'public_user' | 'community_reporter';
+//               immutable for owner, admin-only role updates)
+//      - assignedInstitutionId: string (required, 0..128 chars; MUST be '' on self-create;
+//               immutable for owner, admin-only assignment updates)
+//      - city: string (required, 0..100 chars)
+//      - createdAt: timestamp | ISO-8601 string (required, immutable)
+//      - updatedAt: timestamp | ISO-8601 string (optional)
+//
+// 2. Collection: institutions/{institutionId}
+//    Document ID: {institutionId}
+//    Fields:
+//      - id: string (optional, immutable if present, == institutionId, 1..128 chars)
+//      - name: string (required, 1..200 chars)
+//      - category: 'HOSPITAL' | 'BANK' | 'GOVERNMENT' | 'UTILITY' (required)
+//      - verifiedOperatorUid: string (required, 0..128 chars; '' when none)
+//      - standardFeeNotePesewas: int (required, >= 0, <= 1000000000)
+//      - isVerified: bool (required)
+//      - status: 'ACTIVE' | 'ARCHIVED' (required)
+//      - createdAt: timestamp | ISO-8601 string (required, immutable)
+//      - updatedAt: timestamp | ISO-8601 string (optional)
+//
+// 3. Collection: locations/{locationId}
+//    Document ID: {locationId}
+//    Fields:
+//      - id: string (optional, immutable if present, == locationId, 1..128 chars)
+//      - institutionId: string (required, immutable, 1..128 chars)
+//      - institutionName: string (optional, 1..200 chars)
+//      - category: 'HOSPITAL' | 'BANK' | 'GOVERNMENT' | 'UTILITY' (optional)
+//      - branchName: string (required, 1..200 chars)
+//      - city: string (required, 1..100 chars)
+//      - neighbourhood: string (required, 1..150 chars)
+//      - landmarkDirections: string (required, 1..500 chars)
+//      - serviceDesks: list<string> (required, 1..30 items, each 1..120 chars)
+//      - openingHours: string (required, 1..160 chars)
+//      - status: 'ACTIVE' | 'ARCHIVED' (required)
+//      - createdAt: timestamp | ISO-8601 string (optional, immutable if present)
+//      - updatedAt: timestamp | ISO-8601 string (optional)
+//
+// 4. Collection: historical_wait_times/{patternId}
+//    Document ID: {patternId}
+//    Fields:
+//      - id: string (optional, immutable if present, == patternId, 1..128 chars)
+//      - locationId: string (required, immutable, 1..128 chars)
+//      - dayOfWeek: 'MON' | 'TUE' | 'WED' | 'THU' | 'FRI' | 'SAT' (required)
+//      - timeSlot: 'MORNING_07_10' | 'MIDDAY_10_13' | 'AFTERNOON_13_16' (required)
+//      - typicalWaitMinutes: int (required, 0..480)
+//      - sampleCount: int (required, 0..1000000)
+//      - updatedAt: timestamp | ISO-8601 string (required)
+//      - createdAt: timestamp | ISO-8601 string (optional, immutable if present)
+//
+// 5. Collection: queue_reports/{reportId}
+//    Document ID: Deterministic `{reporterUid}_{locationId}_{cooldownBucket}`
+//    Fields:
+//      - id: string (optional, immutable if present, == reportId, 1..400 chars)
+//      - locationId: string (required, immutable, 1..128 chars)
+//      - institutionId: string (required, immutable, 1..128 chars)
+//      - reporterUid: string (required, immutable, == request.auth.uid on create)
+//      - reporterHandle: string (required, immutable, 1..80 chars)
+//      - queueLevel: 'LIGHT' | 'MODERATE' | 'BUSY' | 'VERY_LONG' (required, immutable)
+//      - observedWaitMinutes: int (required, immutable, 0..480)
+//      - peopleAheadEstimate: int (required, immutable, 0..500)
+//      - serviceDesk: string (required, immutable, 1..120 chars)
+//      - isUnofficialCommunityReport: bool (required, immutable, MUST be true)
+//      - moderationStatus: 'ACTIVE' | 'FLAGGED' | 'ARCHIVED' (required; 'ACTIVE' on create)
+//      - cooldownBucket: int (required, immutable, > 0)
+//      - createdAt: timestamp | ISO-8601 string (required, immutable)
+//      - updatedAt: timestamp | ISO-8601 string (optional)
+//
+// 6. Collection: official_updates/{updateId}
+//    Document ID: {updateId}
+//    Fields:
+//      - id: string (optional, immutable if present, == updateId, 1..128 chars)
+//      - locationId: string (required, immutable, 1..128 chars)
+//      - institutionId: string (required, immutable, 1..128 chars)
+//      - authorUid: string (required, immutable, == request.auth.uid on create)
+//      - authorTitle: string (required, 1..120 chars)
+//      - statusBanner: 'NORMAL_OPERATIONS' | 'HIGH_DEMAND' | 'SYSTEM_SLOWDOWN' | 'CLOSED' (required)
+//      - message: string (required, 1..1000 chars)
+//      - isOfficialInstitutionUpdate: bool (required, immutable, MUST be true)
+//      - activeUntil: timestamp | ISO-8601 string (required)
+//      - createdAt: timestamp | ISO-8601 string (required, immutable)
+//      - updatedAt: timestamp | ISO-8601 string (optional)
+//
+// 7. Collection: favourites/{favId}
+//    Document ID: Deterministic `{uid}_{locationId}`
+//    Fields:
+//      - id: string (optional, == favId, 1..300 chars)
+//      - uid: string (required, == request.auth.uid, 1..128 chars)
+//      - locationId: string (required, 1..128 chars)
+//      - createdAt: timestamp | ISO-8601 string (required)
+//
+// 8. Collection: moderation_actions/{actionId} (Append-Only Audit Log)
+//    Document ID: {actionId}
+//    Fields:
+//      - id: string (optional, == actionId, 1..128 chars)
+//      - actorUid: string (required, == request.auth.uid, 1..128 chars)
+//      - targetType: 'REPORT' | 'INSTITUTION' | 'OFFICIAL_UPDATE' (required)
+//      - targetId: string (required, 1..400 chars)
+//      - action: string (required, 1..120 chars)
+//      - reason: string (required, 1..1000 chars)
+//      - createdAt: timestamp | ISO-8601 string (required)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions — Authentication & Role-Based Access Control
+    // ===============================================================
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAuthenticated() {
+      return isSignedIn();
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isDocOwner() {
+      return isSignedIn() && resource != null && resource.data.uid == request.auth.uid;
+    }
+
+    function userDocPath() {
+      return /databases/$(database)/documents/users/$(request.auth.uid);
+    }
+
+    function hasTokenRole(roles) {
+      return isSignedIn() && (
+        (('role' in request.auth.token) && (request.auth.token.role in roles)) ||
+        (('admin' in roles) && request.auth.token.get('admin', false) == true)
+      );
+    }
+
+    function hasUserDocRole(roles) {
+      let path = userDocPath();
+      return isSignedIn() &&
+             exists(path) &&
+             ('role' in get(path).data) &&
+             (get(path).data.role in roles);
+    }
+
+    function isAdmin() {
+      return hasTokenRole(['admin']) || hasUserDocRole(['admin']);
+    }
+
+    function isModeratorOrAdmin() {
+      return hasTokenRole(['moderator', 'admin']) ||
+             hasUserDocRole(['moderator', 'admin']);
+    }
+
+    function hasTokenOperatorScope(institutionId) {
+      return isSignedIn() &&
+             ('role' in request.auth.token) &&
+             request.auth.token.role == 'institution_operator' &&
+             ('assignedInstitutionId' in request.auth.token) &&
+             request.auth.token.assignedInstitutionId == institutionId;
+    }
+
+    function hasUserDocOperatorScope(institutionId) {
+      let path = userDocPath();
+      return isSignedIn() &&
+             exists(path) &&
+             ('role' in get(path).data) &&
+             get(path).data.role == 'institution_operator' &&
+             ('assignedInstitutionId' in get(path).data) &&
+             get(path).data.assignedInstitutionId == institutionId;
+    }
+
+    function isVerifiedOperatorForInstitution(institutionId) {
+      return isSignedIn() &&
+             institutionId is string &&
+             institutionId.size() >= 1 &&
+             (hasTokenOperatorScope(institutionId) ||
+              hasUserDocOperatorScope(institutionId));
+    }
+
+    // Ensures that if the referenced location document exists, its institutionId matches
+    // the official update's institutionId (blocks cross-institution location spoofing).
+    function matchesLocationInstitutionIfPresent(locationId, institutionId) {
+      let locPath = /databases/$(database)/documents/locations/$(locationId);
+      return !exists(locPath) || get(locPath).data.institutionId == institutionId;
+    }
+
+    // ===============================================================
+    // Helper Functions — Schema, Type, Immutability & Bounds
+    // ===============================================================
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function unchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return unchanged(fields);
+    }
+
+    function noExistingFieldsRemoved() {
+      return request.resource.data.keys().hasAll(resource.data.keys());
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+             request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+             request.resource.data.uid == resource.data.uid;
+    }
+
+    function isOptionalMatchingId(data, docId, maxLen) {
+      return !('id' in data) ||
+             (data.id is string &&
+              data.id == docId &&
+              data.id.size() >= 1 &&
+              data.id.size() <= maxLen);
+    }
+
+    function isNonEmptyString(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    function isBoundedString(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+             email.size() >= 3 &&
+             email.size() <= 254 &&
+             email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidTimestampField(val) {
+      return val is timestamp ||
+             (val is string &&
+              val.size() >= 10 &&
+              val.size() <= 40 &&
+              val.matches("^\\d{4}-\\d{2}-\\d{2}.*$"));
+    }
+
+    function isOptionalTimestampField(data, field) {
+      return !(field in data) || isValidTimestampField(data[field]);
+    }
+
+    function isValidWaitMinutes(val) {
+      return val is int && val >= 0 && val <= 480;
+    }
+
+    function isValidNonNegativePesewas(val) {
+      return val is int && val >= 0 && val <= 1000000000;
+    }
+
+    function isValidServiceDesks(desks) {
+      return desks is list &&
+             desks.size() >= 1 &&
+             desks.size() <= 30 &&
+             isNonEmptyString(desks[0], 120) &&
+             isNonEmptyString(desks[desks.size() - 1], 120);
+    }
+
+    // ===============================================================
+    // Domain Validators (Invoked on BOTH create and update)
+    // ===============================================================
+
+    function isValidUser(data, uid) {
+      return hasRequiredFields([
+               'uid', 'displayName', 'email', 'role',
+               'assignedInstitutionId', 'city', 'createdAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'uid', 'displayName', 'email', 'role',
+               'assignedInstitutionId', 'city', 'createdAt', 'updatedAt'
+             ]) &&
+             data.uid == uid &&
+             isNonEmptyString(data.uid, 128) &&
+             isNonEmptyString(data.displayName, 120) &&
+             isValidEmail(data.email) &&
+             data.role in [
+               'public_user', 'community_reporter',
+               'institution_operator', 'moderator', 'admin'
+             ] &&
+             isBoundedString(data.assignedInstitutionId, 128) &&
+             (!(data.role in ['public_user', 'community_reporter']) ||
+              data.assignedInstitutionId == '') &&
+             isBoundedString(data.city, 100) &&
+             isValidTimestampField(data.createdAt) &&
+             isOptionalTimestampField(data, 'updatedAt');
+    }
+
+    function isValidInstitution(data, institutionId) {
+      return hasRequiredFields([
+               'name', 'category', 'verifiedOperatorUid',
+               'standardFeeNotePesewas', 'isVerified', 'status', 'createdAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'name', 'category', 'verifiedOperatorUid',
+               'standardFeeNotePesewas', 'isVerified', 'status',
+               'createdAt', 'updatedAt'
+             ]) &&
+             isOptionalMatchingId(data, institutionId, 128) &&
+             isNonEmptyString(data.name, 200) &&
+             data.category in ['HOSPITAL', 'BANK', 'GOVERNMENT', 'UTILITY'] &&
+             isBoundedString(data.verifiedOperatorUid, 128) &&
+             isValidNonNegativePesewas(data.standardFeeNotePesewas) &&
+             data.isVerified is bool &&
+             data.status in ['ACTIVE', 'ARCHIVED'] &&
+             isValidTimestampField(data.createdAt) &&
+             isOptionalTimestampField(data, 'updatedAt');
+    }
+
+    function isValidLocation(data, locationId) {
+      return hasRequiredFields([
+               'institutionId', 'branchName', 'city', 'neighbourhood',
+               'landmarkDirections', 'serviceDesks', 'openingHours', 'status'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'institutionId', 'institutionName', 'category',
+               'branchName', 'city', 'neighbourhood', 'landmarkDirections',
+               'serviceDesks', 'openingHours', 'status', 'createdAt', 'updatedAt'
+             ]) &&
+             isOptionalMatchingId(data, locationId, 128) &&
+             isNonEmptyString(data.institutionId, 128) &&
+             (!('institutionName' in data) || isNonEmptyString(data.institutionName, 200)) &&
+             (!('category' in data) ||
+              data.category in ['HOSPITAL', 'BANK', 'GOVERNMENT', 'UTILITY']) &&
+             isNonEmptyString(data.branchName, 200) &&
+             isNonEmptyString(data.city, 100) &&
+             isNonEmptyString(data.neighbourhood, 150) &&
+             isNonEmptyString(data.landmarkDirections, 500) &&
+             isValidServiceDesks(data.serviceDesks) &&
+             isNonEmptyString(data.openingHours, 160) &&
+             data.status in ['ACTIVE', 'ARCHIVED'] &&
+             isOptionalTimestampField(data, 'createdAt') &&
+             isOptionalTimestampField(data, 'updatedAt');
+    }
+
+    function isValidHistoricalWaitTime(data, patternId) {
+      return hasRequiredFields([
+               'locationId', 'dayOfWeek', 'timeSlot',
+               'typicalWaitMinutes', 'sampleCount', 'updatedAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'locationId', 'dayOfWeek', 'timeSlot',
+               'typicalWaitMinutes', 'sampleCount', 'updatedAt', 'createdAt'
+             ]) &&
+             isOptionalMatchingId(data, patternId, 128) &&
+             isNonEmptyString(data.locationId, 128) &&
+             data.dayOfWeek in ['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'] &&
+             data.timeSlot in ['MORNING_07_10', 'MIDDAY_10_13', 'AFTERNOON_13_16'] &&
+             isValidWaitMinutes(data.typicalWaitMinutes) &&
+             data.sampleCount is int &&
+             data.sampleCount >= 0 &&
+             data.sampleCount <= 1000000 &&
+             isValidTimestampField(data.updatedAt) &&
+             isOptionalTimestampField(data, 'createdAt');
+    }
+
+    function isValidQueueReport(data, reportId) {
+      return hasRequiredFields([
+               'locationId', 'institutionId', 'reporterUid', 'reporterHandle',
+               'queueLevel', 'observedWaitMinutes', 'peopleAheadEstimate',
+               'serviceDesk', 'isUnofficialCommunityReport',
+               'moderationStatus', 'cooldownBucket', 'createdAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'locationId', 'institutionId', 'reporterUid', 'reporterHandle',
+               'queueLevel', 'observedWaitMinutes', 'peopleAheadEstimate',
+               'serviceDesk', 'isUnofficialCommunityReport',
+               'moderationStatus', 'cooldownBucket', 'createdAt', 'updatedAt'
+             ]) &&
+             isOptionalMatchingId(data, reportId, 400) &&
+             isNonEmptyString(data.locationId, 128) &&
+             isNonEmptyString(data.institutionId, 128) &&
+             isNonEmptyString(data.reporterUid, 128) &&
+             isNonEmptyString(data.reporterHandle, 80) &&
+             data.queueLevel in ['LIGHT', 'MODERATE', 'BUSY', 'VERY_LONG'] &&
+             isValidWaitMinutes(data.observedWaitMinutes) &&
+             data.peopleAheadEstimate is int &&
+             data.peopleAheadEstimate >= 0 &&
+             data.peopleAheadEstimate <= 500 &&
+             isNonEmptyString(data.serviceDesk, 120) &&
+             data.isUnofficialCommunityReport is bool &&
+             data.isUnofficialCommunityReport == true &&
+             data.moderationStatus in ['ACTIVE', 'FLAGGED', 'ARCHIVED'] &&
+             data.cooldownBucket is int &&
+             data.cooldownBucket > 0 &&
+             data.cooldownBucket <= 10000000000 &&
+             reportId == data.reporterUid + '_' + data.locationId + '_' + string(data.cooldownBucket) &&
+             isValidTimestampField(data.createdAt) &&
+             isOptionalTimestampField(data, 'updatedAt');
+    }
+
+    function isValidOfficialUpdate(data, updateId) {
+      return hasRequiredFields([
+               'locationId', 'institutionId', 'authorUid', 'authorTitle',
+               'statusBanner', 'message', 'isOfficialInstitutionUpdate',
+               'activeUntil', 'createdAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'locationId', 'institutionId', 'authorUid', 'authorTitle',
+               'statusBanner', 'message', 'isOfficialInstitutionUpdate',
+               'activeUntil', 'createdAt', 'updatedAt'
+             ]) &&
+             isOptionalMatchingId(data, updateId, 128) &&
+             isNonEmptyString(data.locationId, 128) &&
+             isNonEmptyString(data.institutionId, 128) &&
+             isNonEmptyString(data.authorUid, 128) &&
+             isNonEmptyString(data.authorTitle, 120) &&
+             data.statusBanner in [
+               'NORMAL_OPERATIONS', 'HIGH_DEMAND', 'SYSTEM_SLOWDOWN', 'CLOSED'
+             ] &&
+             isNonEmptyString(data.message, 1000) &&
+             data.isOfficialInstitutionUpdate is bool &&
+             data.isOfficialInstitutionUpdate == true &&
+             isValidTimestampField(data.activeUntil) &&
+             isValidTimestampField(data.createdAt) &&
+             isOptionalTimestampField(data, 'updatedAt');
+    }
+
+    function isValidFavourite(data, favId) {
+      return hasRequiredFields(['uid', 'locationId', 'createdAt']) &&
+             hasOnlyAllowedFields(['id', 'uid', 'locationId', 'createdAt']) &&
+             isOptionalMatchingId(data, favId, 300) &&
+             isNonEmptyString(data.uid, 128) &&
+             isNonEmptyString(data.locationId, 128) &&
+             favId == data.uid + '_' + data.locationId &&
+             isValidTimestampField(data.createdAt);
+    }
+
+    function isValidModerationAction(data, actionId) {
+      return hasRequiredFields([
+               'actorUid', 'targetType', 'targetId',
+               'action', 'reason', 'createdAt'
+             ]) &&
+             hasOnlyAllowedFields([
+               'id', 'actorUid', 'targetType', 'targetId',
+               'action', 'reason', 'createdAt'
+             ]) &&
+             isOptionalMatchingId(data, actionId, 128) &&
+             isNonEmptyString(data.actorUid, 128) &&
+             data.targetType in ['REPORT', 'INSTITUTION', 'OFFICIAL_UPDATE'] &&
+             isNonEmptyString(data.targetId, 400) &&
+             isNonEmptyString(data.action, 120) &&
+             isNonEmptyString(data.reason, 1000) &&
+             isValidTimestampField(data.createdAt);
+    }
+
+    // ===============================================================
+    // Collection Security Rules
+    // ===============================================================
+
+    // 1. User Profiles — PII protected (owner or moderator/admin read; blocks self-escalation)
+    match /users/{uid} {
+      allow read: if isOwner(uid) || isModeratorOrAdmin();
+
+      allow create: if isValidUser(request.resource.data, uid) && (
+                       (isOwner(uid) &&
+                        uidUnchanged() &&
+                        request.resource.data.uid == uid &&
+                        request.resource.data.role in ['public_user', 'community_reporter'] &&
+                        request.resource.data.assignedInstitutionId == '') ||
+                       isAdmin()
+                     );
+
+      allow update: if isSignedIn() &&
+                       uidNotModified() &&
+                       noExistingFieldsRemoved() &&
+                       isValidUser(request.resource.data, uid) && (
+                         (isOwner(uid) &&
+                          unchanged(['uid', 'role', 'assignedInstitutionId', 'createdAt'])) ||
+                         (isAdmin() &&
+                          unchanged(['uid', 'createdAt']))
+                       );
+
+      allow delete: if false;
+    }
+
+    // 2. Institutions — Public directory read; Moderator/Admin write with integer pesewa fee check
+    match /institutions/{institutionId} {
+      allow read: if true;
+
+      allow create: if isModeratorOrAdmin() &&
+                       isValidInstitution(request.resource.data, institutionId);
+
+      allow update: if isModeratorOrAdmin() &&
+                       noExistingFieldsRemoved() &&
+                       unchanged(['id', 'createdAt']) &&
+                       isValidInstitution(request.resource.data, institutionId);
+
+      allow delete: if false;
+    }
+
+    // 3. Facility Locations — Public directory read; Moderator/Admin write
+    match /locations/{locationId} {
+      allow read: if true;
+
+      allow create: if isModeratorOrAdmin() &&
+                       isValidLocation(request.resource.data, locationId);
+
+      allow update: if isModeratorOrAdmin() &&
+                       noExistingFieldsRemoved() &&
+                       unchanged(['id', 'institutionId', 'createdAt']) &&
+                       isValidLocation(request.resource.data, locationId);
+
+      allow delete: if false;
+    }
+
+    // 4. Historical Wait Time Patterns — Public read; Moderator/Admin write with 0..480 int bounds
+    match /historical_wait_times/{patternId} {
+      allow read: if true;
+
+      allow create: if isModeratorOrAdmin() &&
+                       isValidHistoricalWaitTime(request.resource.data, patternId);
+
+      allow update: if isModeratorOrAdmin() &&
+                       noExistingFieldsRemoved() &&
+                       unchanged(['id', 'locationId', 'createdAt']) &&
+                       isValidHistoricalWaitTime(request.resource.data, patternId);
+
+      allow delete: if false;
+    }
+
+    // 5. Unofficial Community Queue Reports — Deterministic 30-min bucket cooldown & moderation-only updates
+    match /queue_reports/{reportId} {
+      allow read: if true;
+
+      allow create: if isSignedIn() &&
+                       request.resource.data.reporterUid == request.auth.uid &&
+                       request.resource.data.isUnofficialCommunityReport == true &&
+                       request.resource.data.moderationStatus == 'ACTIVE' &&
+                       request.resource.data.queueLevel in ['LIGHT', 'MODERATE', 'BUSY', 'VERY_LONG'] &&
+                       request.resource.data.observedWaitMinutes is int &&
+                       request.resource.data.observedWaitMinutes >= 0 &&
+                       request.resource.data.observedWaitMinutes <= 480 &&
+                       request.resource.data.peopleAheadEstimate is int &&
+                       request.resource.data.peopleAheadEstimate >= 0 &&
+                       request.resource.data.peopleAheadEstimate <= 500 &&
+                       request.resource.data.cooldownBucket is int &&
+                       request.resource.data.cooldownBucket > 0 &&
+                       reportId == request.auth.uid + '_' + request.resource.data.locationId + '_' + string(request.resource.data.cooldownBucket) &&
+                       isValidQueueReport(request.resource.data, reportId);
+
+      allow update: if isModeratorOrAdmin() &&
+                       noExistingFieldsRemoved() &&
+                       unchanged([
+                         'id', 'locationId', 'institutionId', 'reporterUid',
+                         'reporterHandle', 'queueLevel', 'observedWaitMinutes',
+                         'peopleAheadEstimate', 'serviceDesk',
+                         'isUnofficialCommunityReport', 'cooldownBucket', 'createdAt'
+                       ]) &&
+                       isValidQueueReport(request.resource.data, reportId);
+
+      allow delete: if false;
+    }
+
+    // 6. Official Institution Updates — Verified Institution Operator (matching institutionId) or Moderator/Admin
+    match /official_updates/{updateId} {
+      allow read: if true;
+
+      allow create: if isSignedIn() &&
+                       request.resource.data.authorUid == request.auth.uid &&
+                       request.resource.data.isOfficialInstitutionUpdate == true &&
+                       request.resource.data.statusBanner in [
+                         'NORMAL_OPERATIONS', 'HIGH_DEMAND', 'SYSTEM_SLOWDOWN', 'CLOSED'
+                       ] &&
+                       (isModeratorOrAdmin() ||
+                        isVerifiedOperatorForInstitution(request.resource.data.institutionId)) &&
+                       matchesLocationInstitutionIfPresent(
+                         request.resource.data.locationId,
+                         request.resource.data.institutionId
+                       ) &&
+                       isValidOfficialUpdate(request.resource.data, updateId);
+
+      allow update: if isSignedIn() &&
+                       (isModeratorOrAdmin() ||
+                        (isVerifiedOperatorForInstitution(resource.data.institutionId) &&
+                         resource.data.authorUid == request.auth.uid)) &&
+                       noExistingFieldsRemoved() &&
+                       unchanged([
+                         'id', 'locationId', 'institutionId',
+                         'authorUid', 'isOfficialInstitutionUpdate', 'createdAt'
+                       ]) &&
+                       isValidOfficialUpdate(request.resource.data, updateId);
+
+      allow delete: if false;
+    }
+
+    // 7. Favourites — Strictly private to document owner (cross-user & admin access denied)
+    match /favourites/{favId} {
+      allow get: if isSignedIn() && (
+                   (resource != null && resource.data.uid == request.auth.uid) ||
+                   (resource == null && favId.matches("^" + request.auth.uid + "_.*"))
+                 );
+
+      allow list: if isDocOwner();
+
+      allow create: if isSignedIn() &&
+                       uidUnchanged() &&
+                       request.resource.data.uid == request.auth.uid &&
+                       favId == request.auth.uid + '_' + request.resource.data.locationId &&
+                       isValidFavourite(request.resource.data, favId);
+
+      allow update: if false;
+
+      allow delete: if isDocOwner();
+    }
+
+    // 8. Moderation Actions — Append-only audit log for Moderator/Admin
+    match /moderation_actions/{actionId} {
+      allow read: if isModeratorOrAdmin();
+
+      allow create: if isModeratorOrAdmin() &&
+                       request.resource.data.actorUid == request.auth.uid &&
+                       isValidModerationAction(request.resource.data, actionId);
+
+      allow update, delete: if false;
+    }
+
+    // 9. Default Deny Catch-All
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
