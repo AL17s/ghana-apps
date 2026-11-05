@@ -1,0 +1,804 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — JobBridge Ghana (App #09)
+// ===============================================================
+//
+// This security rules file enforces strict schema, RBAC, ownership,
+// integer pesewa salary invariants, and Ghana Data Protection Act
+// (Act 843) privacy boundaries across all 12 collections:
+//
+// 1. Collection: users/{uid}
+//    Fields:
+//      - uid: string (required, immutable, == uid)
+//      - email: string (required, valid email, <= 160 chars)
+//      - displayName: string (required, 1..120 chars)
+//      - role: 'candidate' | 'employer' | 'moderator' | 'administrator'
+//              (self-registration restricted to 'candidate' | 'employer';
+//               only administrator can assign/modify privileged roles)
+//      - location: string (required, 0..160 chars)
+//      - createdAt: string (required, immutable, ISO-8601)
+//      - updatedAt: string (required, ISO-8601)
+//
+// 2. Collection: cv_records/{candidateUid}  [STRICTLY PRIVATE TO CANDIDATE]
+//    Fields:
+//      - candidateUid: string (required, immutable, == candidateUid)
+//      - rawCvText: string (required, 0..50000 chars)
+//      - extractedSkills: list<string> (required, <= 100 items)
+//      - targetRole: string (required, 0..200 chars)
+//      - updatedAt: string (required, ISO-8601)
+//
+// 3. Collection: candidate_profiles/{uid}
+//    Fields:
+//      - uid: string (required, immutable, == uid)
+//      - fullName: string (required, 1..150 chars)
+//      - headline: string (required, 0..250 chars)
+//      - city: string (required, 0..150 chars)
+//      - phone: string (required, 0..40 chars)
+//      - yearsExperience: int (required, 0..70)
+//      - skills: list<string> (required, <= 100 items)
+//      - educationSummary: string (required, 0..2000 chars)
+//      - updatedAt: string (required, ISO-8601)
+//
+// 4. Collection: employers/{employerId}
+//    Fields:
+//      - id: string (required, immutable, == employerId)
+//      - ownerUid: string (required, immutable)
+//      - companyName: string (required, 1..200 chars)
+//      - registrationNumber: string (required, 1..80 chars)
+//      - industry: string (required, 1..120 chars)
+//      - city: string (required, 1..120 chars)
+//      - hrEmail: string (required, valid email, <= 160 chars)
+//      - hrPhone: string (required, 3..40 chars)
+//      - verificationStatus: 'pending' | 'verified' | 'suspended'
+//      - verifiedAt: string | null (optional, ISO-8601 when verified)
+//      - updatedAt: string (required, ISO-8601)
+//
+// 5. Collection: employer_users/{memberId}
+//    Fields:
+//      - id: string (required, immutable, == memberId)
+//      - employerId: string (required, immutable)
+//      - uid: string (required, immutable)
+//      - memberRole: 'owner' | 'recruiter'
+//      - createdAt: string (required, immutable, ISO-8601)
+//
+// 6. Collection: jobs/{jobId}  [VERIFIED EMPLOYERS ONLY FOR PUBLISHED FEED]
+//    Fields:
+//      - id: string (required, immutable, == jobId)
+//      - employerId: string (required, immutable)
+//      - employerName: string (required, 1..200 chars)
+//      - employerVerified: bool (required; true ONLY if employer is verified)
+//      - postedByUid: string (required, immutable)
+//      - title: string (required, 1..200 chars)
+//      - city: string (required, 1..120 chars)
+//      - workMode: 'on-site' | 'hybrid' | 'remote'
+//      - employmentType: 'full-time' | 'contract' | 'national-service' | 'internship'
+//      - salaryMinPesewas: int (required, > 0, <= 50000000)
+//      - salaryMaxPesewas: int (required, >= salaryMinPesewas, <= 50000000)
+//      - requiredSkills: list<string> (required, <= 50 items)
+//      - description: string (required, 1..10000 chars)
+//      - expiresAtDate: string (required, YYYY-MM-DD)
+//      - status: 'draft' | 'published' | 'expired' | 'archived'
+//      - createdAt: string (required, immutable, ISO-8601)
+//      - updatedAt: string (required, ISO-8601)
+//
+// 7. Collection: applications/{appId}  ({candidateUid}_{jobId})
+//    Fields:
+//      - id: string (required, immutable, == appId)
+//      - jobId: string (required, immutable)
+//      - jobTitle: string (required, immutable, 1..200 chars)
+//      - employerId: string (required, immutable)
+//      - employerName: string (required, immutable, 1..200 chars)
+//      - candidateUid: string (required, immutable)
+//      - candidateName: string (required, immutable, 1..150 chars)
+//      - coverNote: string (required, immutable, 0..5000 chars)
+//      - matchedSkillsCount: int (required, immutable, 0..100)
+//      - status: 'applied' | 'shortlisted' | 'interviewing' | 'offered' | 'rejected' | 'withdrawn'
+//      - history: list<map> (required, 1..50 items)
+//      - createdAt: string (required, immutable, ISO-8601)
+//      - updatedAt: string (required, ISO-8601)
+//
+// 8. Collection: saved_jobs/{savedId}  ({uid}_{jobId})
+//    Fields:
+//      - id: string (required, == savedId)
+//      - uid: string (required, == request.auth.uid)
+//      - jobId: string (required)
+//      - savedAt: string (required, ISO-8601)
+//
+// 9. Collection: skills/{skillId}
+//    Fields:
+//      - id: string (required, == skillId)
+//      - name: string (required, 1..150 chars)
+//      - category: string (required, 1..120 chars)
+//
+// 10. Collection: fraud_reports/{reportId}  [HUMAN SCAM REVIEW ONLY]
+//     Fields:
+//       - id: string (required, immutable, == reportId)
+//       - reporterUid: string (required, immutable)
+//       - employerId: string (required, immutable)
+//       - employerName: string (required, immutable, 1..200 chars)
+//       - jobId: string | null (optional, immutable, <= 128 chars)
+//       - reasonCategory: 'recruitment_fee_demand' | 'impersonation' | 'fake_address' | 'misleading_terms'
+//       - details: string (required, immutable, 1..4000 chars)
+//       - demandedFeePesewas: int (required, immutable, >= 0, <= 50000000)
+//       - status: 'pending_review' | 'under_investigation' | 'action_taken' | 'dismissed'
+//       - moderatorNote: string | null (optional, <= 2000 chars)
+//       - createdAt: string (required, immutable, ISO-8601)
+//       - updatedAt: string (required, ISO-8601)
+//
+// 11. Collection: verification_records/{recordId}
+//     Fields:
+//       - id: string (required, immutable, == recordId)
+//       - employerId: string (required, immutable)
+//       - submittedByUid: string (required, immutable)
+//       - registrationNumber: string (required, immutable, 1..80 chars)
+//       - businessLandmark: string (required, immutable, 1..500 chars)
+//       - status: 'pending' | 'approved' | 'rejected'
+//       - reviewerUid: string | null (optional, <= 128 chars)
+//       - reviewNote: string | null (optional, <= 2000 chars)
+//       - createdAt: string (required, immutable, ISO-8601)
+//       - updatedAt: string (required, ISO-8601)
+//
+// 12. Collection: audit_logs/{logId}
+//     Fields:
+//       - id: string (required, == logId)
+//       - actorUid: string (required, == request.auth.uid)
+//       - action: string (required, 1..120 chars)
+//       - targetCollection: string (required, 1..120 chars)
+//       - targetId: string (required, 1..128 chars)
+//       - summary: string (required, 1..2000 chars)
+//       - createdAt: string (required, ISO-8601)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isSignedIn() {
+      return isAuthenticated();
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == resource.data.uid;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isBoundedString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() >= 5 &&
+        email.size() <= 160 &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidDateString(dateStr) {
+      return dateStr is string &&
+        dateStr.size() >= 19 &&
+        dateStr.size() <= 64 &&
+        dateStr.matches("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}.*Z?$");
+    }
+
+    function isValidAccraCalendarDate(dateStr) {
+      return dateStr is string &&
+        dateStr.size() == 10 &&
+        dateStr.matches("^\\d{4}-\\d{2}-\\d{2}$");
+    }
+
+    function isValidStringList(listVal, maxItems, maxItemLen) {
+      return listVal is list &&
+        listVal.size() <= maxItems &&
+        (listVal.size() == 0 || (
+          isBoundedString(listVal[0], 1, maxItemLen) &&
+          isBoundedString(listVal[listVal.size() - 1], 1, maxItemLen)
+        ));
+    }
+
+    // Role-based access helpers (custom claims OR locked-down users/{uid} document)
+    function userDocPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+
+    function getStoredUserRole() {
+      return isSignedIn() && exists(userDocPath(request.auth.uid))
+        ? get(userDocPath(request.auth.uid)).data.role
+        : null;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        ('role' in request.auth.token && request.auth.token.role == 'administrator') ||
+        getStoredUserRole() == 'administrator'
+      );
+    }
+
+    function isModerator() {
+      return isSignedIn() && (
+        ('role' in request.auth.token && request.auth.token.role == 'moderator') ||
+        getStoredUserRole() == 'moderator'
+      );
+    }
+
+    function isStaff() {
+      return isAdmin() || isModerator();
+    }
+
+    function employerDocPath(employerId) {
+      return /databases/$(database)/documents/employers/$(employerId);
+    }
+
+    function isEmployerOwner(employerId) {
+      return isSignedIn() &&
+        employerId is string &&
+        exists(employerDocPath(employerId)) &&
+        get(employerDocPath(employerId)).data.ownerUid == request.auth.uid;
+    }
+
+    function isEmployerVerifiedInDb(employerId) {
+      return employerId is string &&
+        exists(employerDocPath(employerId)) &&
+        get(employerDocPath(employerId)).data.verificationStatus == 'verified';
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in BOTH create and update rules)
+    // ===============================================================
+
+    function isValidUser(data, uid) {
+      return hasRequiredFields(['uid', 'email', 'displayName', 'role', 'location', 'createdAt', 'updatedAt']) &&
+        hasOnlyAllowedFields(['uid', 'email', 'displayName', 'role', 'location', 'createdAt', 'updatedAt']) &&
+        data.uid == uid &&
+        isBoundedString(data.uid, 1, 128) &&
+        isValidEmail(data.email) &&
+        isBoundedString(data.displayName, 1, 120) &&
+        data.role in ['candidate', 'employer', 'moderator', 'administrator'] &&
+        isBoundedString(data.location, 0, 160) &&
+        isValidDateString(data.createdAt) &&
+        isValidDateString(data.updatedAt);
+    }
+
+    function isValidCvRecord(data, candidateUid) {
+      return hasRequiredFields(['candidateUid', 'rawCvText', 'extractedSkills', 'targetRole', 'updatedAt']) &&
+        hasOnlyAllowedFields(['candidateUid', 'rawCvText', 'extractedSkills', 'targetRole', 'updatedAt']) &&
+        data.candidateUid == candidateUid &&
+        isBoundedString(data.candidateUid, 1, 128) &&
+        isBoundedString(data.rawCvText, 0, 50000) &&
+        isValidStringList(data.extractedSkills, 100, 150) &&
+        isBoundedString(data.targetRole, 0, 200) &&
+        isValidDateString(data.updatedAt);
+    }
+
+    function isValidCandidateProfile(data, uid) {
+      return hasRequiredFields(['uid', 'fullName', 'headline', 'city', 'phone', 'yearsExperience', 'skills', 'educationSummary', 'updatedAt']) &&
+        hasOnlyAllowedFields(['uid', 'fullName', 'headline', 'city', 'phone', 'yearsExperience', 'skills', 'educationSummary', 'updatedAt']) &&
+        data.uid == uid &&
+        isBoundedString(data.uid, 1, 128) &&
+        isBoundedString(data.fullName, 1, 150) &&
+        isBoundedString(data.headline, 0, 250) &&
+        isBoundedString(data.city, 0, 150) &&
+        isBoundedString(data.phone, 0, 40) &&
+        data.yearsExperience is int &&
+        data.yearsExperience >= 0 &&
+        data.yearsExperience <= 70 &&
+        isValidStringList(data.skills, 100, 150) &&
+        isBoundedString(data.educationSummary, 0, 2000) &&
+        isValidDateString(data.updatedAt);
+    }
+
+    function isValidEmployer(data, employerId) {
+      return hasRequiredFields(['id', 'ownerUid', 'companyName', 'registrationNumber', 'industry', 'city', 'hrEmail', 'hrPhone', 'verificationStatus', 'updatedAt']) &&
+        hasOnlyAllowedFields(['id', 'ownerUid', 'companyName', 'registrationNumber', 'industry', 'city', 'hrEmail', 'hrPhone', 'verificationStatus', 'verifiedAt', 'updatedAt']) &&
+        data.id == employerId &&
+        isBoundedString(data.id, 1, 128) &&
+        isBoundedString(data.ownerUid, 1, 128) &&
+        isBoundedString(data.companyName, 1, 200) &&
+        isBoundedString(data.registrationNumber, 1, 80) &&
+        isBoundedString(data.industry, 1, 120) &&
+        isBoundedString(data.city, 1, 120) &&
+        isValidEmail(data.hrEmail) &&
+        isBoundedString(data.hrPhone, 3, 40) &&
+        data.verificationStatus in ['pending', 'verified', 'suspended'] &&
+        (!('verifiedAt' in data) || data.verifiedAt == null || isValidDateString(data.verifiedAt)) &&
+        isValidDateString(data.updatedAt);
+    }
+
+    function isValidEmployerUser(data, memberId) {
+      return hasRequiredFields(['id', 'employerId', 'uid', 'memberRole', 'createdAt']) &&
+        hasOnlyAllowedFields(['id', 'employerId', 'uid', 'memberRole', 'createdAt']) &&
+        data.id == memberId &&
+        isBoundedString(data.id, 1, 260) &&
+        isBoundedString(data.employerId, 1, 128) &&
+        isBoundedString(data.uid, 1, 128) &&
+        data.memberRole in ['owner', 'recruiter'] &&
+        isValidDateString(data.createdAt);
+    }
+
+    function isValidJob(data, jobId) {
+      return hasRequiredFields([
+          'id', 'employerId', 'employerName', 'employerVerified', 'postedByUid',
+          'title', 'city', 'workMode', 'employmentType',
+          'salaryMinPesewas', 'salaryMaxPesewas', 'requiredSkills',
+          'description', 'expiresAtDate', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        hasOnlyAllowedFields([
+          'id', 'employerId', 'employerName', 'employerVerified', 'postedByUid',
+          'title', 'city', 'workMode', 'employmentType',
+          'salaryMinPesewas', 'salaryMaxPesewas', 'requiredSkills',
+          'description', 'expiresAtDate', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id == jobId &&
+        isBoundedString(data.id, 1, 128) &&
+        isBoundedString(data.employerId, 1, 128) &&
+        isBoundedString(data.employerName, 1, 200) &&
+        data.employerVerified is bool &&
+        isBoundedString(data.postedByUid, 1, 128) &&
+        isBoundedString(data.title, 1, 200) &&
+        isBoundedString(data.city, 1, 120) &&
+        data.workMode in ['on-site', 'hybrid', 'remote'] &&
+        data.employmentType in ['full-time', 'contract', 'national-service', 'internship'] &&
+        data.salaryMinPesewas is int &&
+        data.salaryMaxPesewas is int &&
+        data.salaryMinPesewas > 0 &&
+        data.salaryMaxPesewas >= data.salaryMinPesewas &&
+        data.salaryMaxPesewas <= 50000000 &&
+        isValidStringList(data.requiredSkills, 50, 150) &&
+        isBoundedString(data.description, 1, 10000) &&
+        isValidAccraCalendarDate(data.expiresAtDate) &&
+        data.status in ['draft', 'published', 'expired', 'archived'] &&
+        isValidDateString(data.createdAt) &&
+        isValidDateString(data.updatedAt);
+    }
+
+    function isValidJobVerificationState(data) {
+      let verifiedInDb = isEmployerVerifiedInDb(data.employerId);
+      return (!data.employerVerified || verifiedInDb) &&
+        (data.status != 'published' || (verifiedInDb && data.employerVerified == true));
+    }
+
+    function isValidHistoryEntry(entry) {
+      return entry is map &&
+        entry.keys().hasAll(['status', 'at', 'byUid']) &&
+        entry.keys().hasOnly(['status', 'at', 'byUid']) &&
+        entry.status in ['applied', 'shortlisted', 'interviewing', 'offered', 'rejected', 'withdrawn'] &&
+        isValidDateString(entry.at) &&
+        isBoundedString(entry.byUid, 1, 128);
+    }
+
+    function isValidApplication(data, appId) {
+      return hasRequiredFields([
+          'id', 'jobId', 'jobTitle', 'employerId', 'employerName',
+          'candidateUid', 'candidateName', 'coverNote', 'matchedSkillsCount',
+          'status', 'history', 'createdAt', 'updatedAt'
+        ]) &&
+        hasOnlyAllowedFields([
+          'id', 'jobId', 'jobTitle', 'employerId', 'employerName',
+          'candidateUid', 'candidateName', 'coverNote', 'matchedSkillsCount',
+          'status', 'history', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id == appId &&
+        isBoundedString(data.id, 1, 260) &&
+        isBoundedString(data.jobId, 1, 128) &&
+        isBoundedString(data.jobTitle, 1, 200) &&
+        isBoundedString(data.employerId, 1, 128) &&
+        isBoundedString(data.employerName, 1, 200) &&
+        isBoundedString(data.candidateUid, 1, 128) &&
+        isBoundedString(data.candidateName, 1, 150) &&
+        isBoundedString(data.coverNote, 0, 5000) &&
+        data.matchedSkillsCount is int &&
+        data.matchedSkillsCount >= 0 &&
+        data.matchedSkillsCount <= 100 &&
+        data.status in ['applied', 'shortlisted', 'interviewing', 'offered', 'rejected', 'withdrawn'] &&
+        data.history is list &&
+        data.history.size() >= 1 &&
+        data.history.size() <= 50 &&
+        isValidHistoryEntry(data.history[0]) &&
+        isValidHistoryEntry(data.history[data.history.size() - 1]) &&
+        isValidDateString(data.createdAt) &&
+        isValidDateString(data.updatedAt);
+    }
+
+    function isValidSavedJob(data, savedId) {
+      return hasRequiredFields(['id', 'uid', 'jobId', 'savedAt']) &&
+        hasOnlyAllowedFields(['id', 'uid', 'jobId', 'savedAt']) &&
+        data.id == savedId &&
+        isBoundedString(data.id, 1, 260) &&
+        isBoundedString(data.uid, 1, 128) &&
+        isBoundedString(data.jobId, 1, 128) &&
+        isValidDateString(data.savedAt);
+    }
+
+    function isValidSkill(data, skillId) {
+      return hasRequiredFields(['id', 'name', 'category']) &&
+        hasOnlyAllowedFields(['id', 'name', 'category']) &&
+        data.id == skillId &&
+        isBoundedString(data.id, 1, 128) &&
+        isBoundedString(data.name, 1, 150) &&
+        isBoundedString(data.category, 1, 120);
+    }
+
+    function isValidFraudReport(data, reportId) {
+      return hasRequiredFields([
+          'id', 'reporterUid', 'employerId', 'employerName',
+          'reasonCategory', 'details', 'demandedFeePesewas',
+          'status', 'createdAt', 'updatedAt'
+        ]) &&
+        hasOnlyAllowedFields([
+          'id', 'reporterUid', 'employerId', 'employerName', 'jobId',
+          'reasonCategory', 'details', 'demandedFeePesewas',
+          'status', 'moderatorNote', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id == reportId &&
+        isBoundedString(data.id, 1, 128) &&
+        isBoundedString(data.reporterUid, 1, 128) &&
+        isBoundedString(data.employerId, 1, 128) &&
+        isBoundedString(data.employerName, 1, 200) &&
+        (!('jobId' in data) || data.jobId == null || isBoundedString(data.jobId, 0, 128)) &&
+        data.reasonCategory in ['recruitment_fee_demand', 'impersonation', 'fake_address', 'misleading_terms'] &&
+        isBoundedString(data.details, 1, 4000) &&
+        data.demandedFeePesewas is int &&
+        data.demandedFeePesewas >= 0 &&
+        data.demandedFeePesewas <= 50000000 &&
+        data.status in ['pending_review', 'under_investigation', 'action_taken', 'dismissed'] &&
+        (!('moderatorNote' in data) || data.moderatorNote == null || isBoundedString(data.moderatorNote, 0, 2000)) &&
+        isValidDateString(data.createdAt) &&
+        isValidDateString(data.updatedAt);
+    }
+
+    function isValidVerificationRecord(data, recordId) {
+      return hasRequiredFields([
+          'id', 'employerId', 'submittedByUid', 'registrationNumber',
+          'businessLandmark', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        hasOnlyAllowedFields([
+          'id', 'employerId', 'submittedByUid', 'registrationNumber',
+          'businessLandmark', 'status', 'reviewerUid', 'reviewNote',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.id == recordId &&
+        isBoundedString(data.id, 1, 128) &&
+        isBoundedString(data.employerId, 1, 128) &&
+        isBoundedString(data.submittedByUid, 1, 128) &&
+        isBoundedString(data.registrationNumber, 1, 80) &&
+        isBoundedString(data.businessLandmark, 1, 500) &&
+        data.status in ['pending', 'approved', 'rejected'] &&
+        (!('reviewerUid' in data) || data.reviewerUid == null || isBoundedString(data.reviewerUid, 1, 128)) &&
+        (!('reviewNote' in data) || data.reviewNote == null || isBoundedString(data.reviewNote, 0, 2000)) &&
+        isValidDateString(data.createdAt) &&
+        isValidDateString(data.updatedAt);
+    }
+
+    function isValidAuditLog(data, logId) {
+      return hasRequiredFields(['id', 'actorUid', 'action', 'targetCollection', 'targetId', 'summary', 'createdAt']) &&
+        hasOnlyAllowedFields(['id', 'actorUid', 'action', 'targetCollection', 'targetId', 'summary', 'createdAt']) &&
+        data.id == logId &&
+        isBoundedString(data.id, 1, 128) &&
+        isBoundedString(data.actorUid, 1, 128) &&
+        isBoundedString(data.action, 1, 120) &&
+        isBoundedString(data.targetCollection, 1, 120) &&
+        isBoundedString(data.targetId, 1, 128) &&
+        isBoundedString(data.summary, 1, 2000) &&
+        isValidDateString(data.createdAt);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. users/{uid} — Block self-escalation to moderator/administrator
+    match /users/{uid} {
+      allow read: if isOwner(uid) || isStaff();
+
+      allow create: if isSignedIn() &&
+        isValidUser(request.resource.data, uid) &&
+        (
+          (isOwner(uid) && uidUnchanged() && request.resource.data.role in ['candidate', 'employer']) ||
+          isAdmin()
+        );
+
+      allow update: if isSignedIn() &&
+        isValidUser(request.resource.data, uid) &&
+        uidNotModified() &&
+        areImmutableFieldsUnchanged(['uid', 'createdAt']) &&
+        (
+          (isOwner(uid) && request.resource.data.role == resource.data.role) ||
+          isAdmin()
+        );
+
+      allow delete: if false;
+    }
+
+    // 2. cv_records/{candidateUid} — NON-NEGOTIABLE PRIVACY RULE
+    // Strictly private to the candidate ONLY. Even moderators and administrators are denied.
+    match /cv_records/{candidateUid} {
+      allow read, delete: if isOwner(candidateUid);
+
+      allow create, update: if isOwner(candidateUid) &&
+        isValidCvRecord(request.resource.data, candidateUid);
+    }
+
+    // 3. candidate_profiles/{uid} — Public-to-authenticated career profile summary
+    match /candidate_profiles/{uid} {
+      allow read: if isSignedIn();
+
+      allow create, update: if isOwner(uid) &&
+        isValidCandidateProfile(request.resource.data, uid);
+
+      allow delete: if false;
+    }
+
+    // 4. employers/{employerId} — Public verification directory; staff-only verification gate
+    match /employers/{employerId} {
+      allow read: if true;
+
+      allow create: if isSignedIn() &&
+        isValidEmployer(request.resource.data, employerId) &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        request.resource.data.verificationStatus == 'pending' &&
+        (!('verifiedAt' in request.resource.data) || request.resource.data.verifiedAt == null);
+
+      allow update: if isSignedIn() &&
+        isValidEmployer(request.resource.data, employerId) &&
+        areImmutableFieldsUnchanged(['id', 'ownerUid']) &&
+        (
+          // Owner can update company contact details ONLY if verificationStatus and verifiedAt remain unchanged
+          (
+            resource.data.ownerUid == request.auth.uid &&
+            areImmutableFieldsUnchanged(['verificationStatus', 'verifiedAt'])
+          ) ||
+          // Staff (moderator/administrator) can update verificationStatus, verifiedAt, and updatedAt
+          (
+            isStaff() &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['verificationStatus', 'verifiedAt', 'updatedAt'])
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // 5. employer_users/{memberId} — Membership records linking employers and recruiters
+    match /employer_users/{memberId} {
+      allow get: if isSignedIn() && (
+        isStaff() ||
+        (resource == null && memberId.matches('^.*_' + request.auth.uid + '$')) ||
+        (resource != null && (
+          resource.data.uid == request.auth.uid ||
+          isEmployerOwner(resource.data.employerId)
+        ))
+      );
+
+      allow list: if isSignedIn() && (
+        isStaff() ||
+        resource.data.uid == request.auth.uid ||
+        isEmployerOwner(resource.data.employerId)
+      );
+
+      allow create: if isSignedIn() &&
+        isValidEmployerUser(request.resource.data, memberId) &&
+        request.resource.data.uid == request.auth.uid &&
+        isEmployerOwner(request.resource.data.employerId);
+
+      allow update: if isSignedIn() &&
+        isValidEmployerUser(request.resource.data, memberId) &&
+        areImmutableFieldsUnchanged(['id', 'employerId', 'uid', 'createdAt']) &&
+        (isEmployerOwner(resource.data.employerId) || isStaff());
+
+      allow delete: if false;
+    }
+
+    // 6. jobs/{jobId} — NON-NEGOTIABLE VERIFIED EMPLOYER RULE
+    // Public feed shows ONLY published jobs from verified employers; integer pesewas enforced.
+    match /jobs/{jobId} {
+      allow read: if (resource.data.status == 'published' && resource.data.employerVerified == true) ||
+        (isSignedIn() && (
+          resource.data.postedByUid == request.auth.uid ||
+          isEmployerOwner(resource.data.employerId) ||
+          isStaff()
+        ));
+
+      allow create: if isSignedIn() &&
+        isValidJob(request.resource.data, jobId) &&
+        isValidJobVerificationState(request.resource.data) &&
+        (
+          isEmployerVerifiedInDb(request.resource.data.employerId) ||
+          (request.resource.data.status == 'draft' && request.resource.data.employerVerified == false)
+        ) &&
+        (
+          (
+            isEmployerOwner(request.resource.data.employerId) &&
+            request.resource.data.postedByUid == request.auth.uid
+          ) ||
+          isStaff()
+        );
+
+      allow update: if isSignedIn() &&
+        isValidJob(request.resource.data, jobId) &&
+        areImmutableFieldsUnchanged(['id', 'employerId', 'postedByUid', 'createdAt']) &&
+        isValidJobVerificationState(request.resource.data) &&
+        (
+          isEmployerVerifiedInDb(request.resource.data.employerId) ||
+          isStaff() ||
+          (request.resource.data.status == 'draft' && request.resource.data.employerVerified == false)
+        ) &&
+        (
+          (
+            isEmployerOwner(resource.data.employerId) &&
+            request.resource.data.postedByUid == request.auth.uid
+          ) ||
+          isStaff()
+        );
+
+      allow delete: if false;
+    }
+
+    // 7. applications/{appId} — Cross-tenant isolated job applications ({candidateUid}_{jobId})
+    match /applications/{appId} {
+      allow get: if isSignedIn() && (
+        isStaff() ||
+        (resource == null && appId.matches('^' + request.auth.uid + '_.*')) ||
+        (resource != null && (
+          resource.data.candidateUid == request.auth.uid ||
+          isEmployerOwner(resource.data.employerId)
+        ))
+      );
+
+      allow list: if isSignedIn() && (
+        isStaff() ||
+        resource.data.candidateUid == request.auth.uid ||
+        isEmployerOwner(resource.data.employerId)
+      );
+
+      allow create: if isSignedIn() &&
+        isValidApplication(request.resource.data, appId) &&
+        appId == request.auth.uid + '_' + request.resource.data.jobId &&
+        request.resource.data.candidateUid == request.auth.uid &&
+        request.resource.data.status == 'applied' &&
+        request.resource.data.history.size() == 1 &&
+        request.resource.data.history[0].status == 'applied' &&
+        request.resource.data.history[0].byUid == request.auth.uid;
+
+      allow update: if isSignedIn() &&
+        isValidApplication(request.resource.data, appId) &&
+        areImmutableFieldsUnchanged([
+          'id', 'jobId', 'jobTitle', 'employerId', 'employerName',
+          'candidateUid', 'candidateName', 'coverNote', 'matchedSkillsCount', 'createdAt'
+        ]) &&
+        (
+          request.resource.data.history == resource.data.history ||
+          request.resource.data.history.size() == resource.data.history.size() + 1
+        ) &&
+        (
+          (
+            resource.data.candidateUid == request.auth.uid &&
+            request.resource.data.status == 'withdrawn'
+          ) ||
+          isEmployerOwner(resource.data.employerId) ||
+          isStaff()
+        );
+
+      allow delete: if false;
+    }
+
+    // 8. saved_jobs/{savedId} — Private bookmarked jobs ({uid}_{jobId})
+    match /saved_jobs/{savedId} {
+      allow get: if isSignedIn() && (
+        (resource == null && savedId.matches('^' + request.auth.uid + '_.*')) ||
+        (resource != null && resource.data.uid == request.auth.uid)
+      );
+
+      allow list: if isSignedIn() && resource.data.uid == request.auth.uid;
+
+      allow create: if isSignedIn() &&
+        isValidSavedJob(request.resource.data, savedId) &&
+        savedId == request.auth.uid + '_' + request.resource.data.jobId &&
+        request.resource.data.uid == request.auth.uid;
+
+      allow update: if false;
+
+      allow delete: if isSignedIn() && resource.data.uid == request.auth.uid;
+    }
+
+    // 9. skills/{skillId} — Public skill taxonomy; staff-managed
+    match /skills/{skillId} {
+      allow read: if true;
+
+      allow create, update: if isStaff() &&
+        isValidSkill(request.resource.data, skillId);
+
+      allow delete: if isStaff();
+    }
+
+    // 10. fraud_reports/{reportId} — NON-NEGOTIABLE HUMAN REVIEW RULE
+    // Reports enter 'pending_review' ONLY; staff review required for status transitions.
+    match /fraud_reports/{reportId} {
+      allow read: if isSignedIn() && (
+        resource.data.reporterUid == request.auth.uid ||
+        isStaff()
+      );
+
+      allow create: if isSignedIn() &&
+        isValidFraudReport(request.resource.data, reportId) &&
+        request.resource.data.reporterUid == request.auth.uid &&
+        request.resource.data.status == 'pending_review' &&
+        (!('moderatorNote' in request.resource.data) || request.resource.data.moderatorNote == null);
+
+      allow update: if isStaff() &&
+        isValidFraudReport(request.resource.data, reportId) &&
+        areImmutableFieldsUnchanged([
+          'id', 'reporterUid', 'employerId', 'employerName', 'jobId',
+          'reasonCategory', 'details', 'demandedFeePesewas', 'createdAt'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // 11. verification_records/{recordId} — Employer verification submissions
+    match /verification_records/{recordId} {
+      allow read: if isSignedIn() && (
+        resource.data.submittedByUid == request.auth.uid ||
+        isStaff()
+      );
+
+      allow create: if isSignedIn() &&
+        isValidVerificationRecord(request.resource.data, recordId) &&
+        request.resource.data.submittedByUid == request.auth.uid &&
+        request.resource.data.status == 'pending' &&
+        (!('reviewerUid' in request.resource.data) || request.resource.data.reviewerUid == null);
+
+      allow update: if isStaff() &&
+        isValidVerificationRecord(request.resource.data, recordId) &&
+        areImmutableFieldsUnchanged([
+          'id', 'employerId', 'submittedByUid', 'registrationNumber',
+          'businessLandmark', 'createdAt'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // 12. audit_logs/{logId} — Append-only moderator/administrator audit trail
+    match /audit_logs/{logId} {
+      allow read: if isStaff();
+
+      allow create: if isStaff() &&
+        isValidAuditLog(request.resource.data, logId) &&
+        request.resource.data.actorUid == request.auth.uid;
+
+      allow update, delete: if false;
+    }
+
+    // Default Deny Catch-All
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
