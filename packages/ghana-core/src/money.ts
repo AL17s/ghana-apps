@@ -52,6 +52,18 @@ export function parseGHSToPesewas(rawInput: string | number): number {
 }
 
 /**
+ * Non-throwing variant of parseGHSToPesewas for UI validation paths.
+ * Returns null when the input is empty or not a valid GHS amount.
+ */
+export function tryParseGHSToPesewas(rawInput: string | number): number | null {
+  try {
+    return parseGHSToPesewas(rawInput);
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Formats integer pesewas into display GHS currency string, e.g. "GHS 1,250.50".
  */
 export function formatGHS(pesewas: number): string {

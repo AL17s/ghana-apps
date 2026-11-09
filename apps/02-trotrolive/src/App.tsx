@@ -148,7 +148,7 @@ export function App() {
     >
       {toast && (
         <div
-          className={`gh-alert ${toast.type === 'ok' ? 'gh-alert-success' : 'gh-alert-danger'}`}
+          className={`gh-alert ${toast.type === 'ok' ? 'gh-alert-success' : 'gh-alert-error'}`}
           role="status"
           style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem' }}
         >

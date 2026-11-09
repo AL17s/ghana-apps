@@ -9,7 +9,7 @@ import {
   formatAccraDateTime,
   formatGHS,
   isValidGhanaPhone,
-  parseGHSToPesewas,
+  tryParseGHSToPesewas,
   todayAccraDate,
   useOnlineStatus
 } from '@ghana-apps/core';
@@ -208,7 +208,7 @@ function JobBridgeWorkspace() {
 
   const filteredJobs = useMemo(() => {
     if (!snapshot) return [];
-    const minPesewas = minSalaryGhs.trim() ? (parseGHSToPesewas(minSalaryGhs) ?? 0) : 0;
+    const minPesewas = minSalaryGhs.trim() ? (tryParseGHSToPesewas(minSalaryGhs) ?? 0) : 0;
     const q = searchTerm.trim().toLowerCase();
     return snapshot.visiblePublicJobs.filter((job) => {
       if (cityFilter !== 'ALL' && !job.city.toLowerCase().includes(cityFilter.toLowerCase())) {
@@ -389,8 +389,8 @@ function JobBridgeWorkspace() {
       setFeedback({ type: 'error', text: 'Select an employer profile first.' });
       return;
     }
-    const minPesewas = parseGHSToPesewas(postMinGhs);
-    const maxPesewas = parseGHSToPesewas(postMaxGhs);
+    const minPesewas = tryParseGHSToPesewas(postMinGhs);
+    const maxPesewas = tryParseGHSToPesewas(postMaxGhs);
     if (minPesewas === null || maxPesewas === null) {
       setFeedback({ type: 'error', text: 'Enter valid GHS salary amounts.' });
       return;
@@ -491,7 +491,7 @@ function JobBridgeWorkspace() {
       });
       return;
     }
-    const feePesewas = parseGHSToPesewas(fraudFeeGhs) ?? 0;
+    const feePesewas = tryParseGHSToPesewas(fraudFeeGhs) ?? 0;
     setBusyAction(true);
     try {
       await jobService.submitFraudReport({

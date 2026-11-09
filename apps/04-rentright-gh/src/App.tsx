@@ -31,7 +31,7 @@ import {
   EmptyState,
   StatCard,
   formatGHS,
-  parseGHSToPesewas,
+  tryParseGHSToPesewas,
   todayAccraDate,
 } from '@ghana-apps/core';
 import { computeRentCoverage } from './domain/rentCoverageEngine';
@@ -343,7 +343,7 @@ function PropertiesScreen({
     e.preventDefault();
     setError(null);
     setFeedback(null);
-    const askPesewas = parseGHSToPesewas(monthlyGhs);
+    const askPesewas = tryParseGHSToPesewas(monthlyGhs);
     if (!title.trim() || !neighbourhood.trim() || !landmarks.trim()) {
       setError('Please fill property title, neighbourhood, and Ghana landmark directions.');
       return;
@@ -583,8 +583,8 @@ function TenanciesScreen({
     e.preventDefault();
     setError(null);
     setSuccess(null);
-    const rentPesewas = parseGHSToPesewas(monthlyGhs);
-    const depositPesewas = parseGHSToPesewas(depositGhs) ?? 0;
+    const rentPesewas = tryParseGHSToPesewas(monthlyGhs);
+    const depositPesewas = tryParseGHSToPesewas(depositGhs) ?? 0;
     const selectedProp = workspace.properties.find((p) => p.id === propertyId);
     if (!selectedProp) {
       setError('Select a valid property first.');
@@ -1065,7 +1065,7 @@ function NewPaymentScreen({
       setError('Select an active tenancy you participate in.');
       return;
     }
-    const pesewas = parseGHSToPesewas(amountGhs);
+    const pesewas = tryParseGHSToPesewas(amountGhs);
     if (!pesewas || pesewas <= 0) {
       setError('Enter a positive payment amount in GHS (e.g. 2800.00).');
       return;
@@ -1373,7 +1373,7 @@ function NewMaintenanceScreen({
       setError('Optional photo link must start with https:// (Firebase Storage is disabled on Spark).');
       return;
     }
-    const costPesewas = parseGHSToPesewas(estCostGhs) ?? 0;
+    const costPesewas = tryParseGHSToPesewas(estCostGhs) ?? 0;
 
     setSaving(true);
     try {

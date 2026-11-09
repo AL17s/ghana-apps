@@ -32,7 +32,7 @@ import {
   EmptyState,
   StatCard,
   formatGHS,
-  parseGHSToPesewas,
+  tryParseGHSToPesewas,
 } from '@ghana-apps/core';
 import {
   canRoleChangeOfficialStatus,
@@ -708,7 +708,7 @@ function MunicipalDashboardScreen({
       setError('Select an issue and write a clear public resolution/dispatch note.');
       return;
     }
-    const costPesewas = parseGHSToPesewas(budgetGhs) ?? 0;
+    const costPesewas = tryParseGHSToPesewas(budgetGhs) ?? 0;
     try {
       await transitionOfficialIssueStatus(workspace.currentUser, target, {
         nextStatus,
