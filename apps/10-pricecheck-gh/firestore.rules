@@ -1,0 +1,553 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — PriceCheck GH (App #10)
+// ===============================================================
+//
+// All money is stored as integer pesewas. All dates are Africa/Accra
+// (GMT+0). Timestamps are ISO-8601 strings written by the client.
+// Staff = 'moderator' | 'administrator', resolved from Firebase Auth
+// custom claims OR the locked-down users/{uid}.role field (which users
+// can never self-escalate — see users rules).
+//
+// 1. users/{uid}  [PII — owner or staff only]
+//    - uid: string (required, immutable, == {uid})
+//    - email: string (required, valid email, <= 160)
+//    - displayName: string (required, 1..120)
+//    - role: 'public_user' | 'contributor' | 'merchant' | 'moderator' | 'administrator'
+//            (self-registration limited to the first three; immutable for owner)
+//    - city: string (required, 0..120)
+//    - createdAt: string ISO-8601 (required, immutable)
+//    - updatedAt: string ISO-8601 (required)
+//
+// 2. products/{productId}  [public read, staff write]
+//    - id: string (== {productId}), name 1..160, brand 0..120
+//    - category: 'Grains & Staples' | 'Cooking Oils & Dairy' | 'Protein & Fresh'
+//                | 'Building Materials' | 'Household & LPG'
+//    - status: 'active' | 'merged_duplicate' | 'archived'
+//    - mergedIntoProductId?: string 1..128 (!= id)
+//    - createdAt (immutable), updatedAt: ISO-8601 strings
+//
+// 3. product_variants/{variantId}  [public read, staff write]
+//    - id (== {variantId}), productId 1..128, productName 1..160,
+//      variantLabel 1..160, unitSize 1..60, barcodeOrCode 0..64
+//    - status: 'active' | 'archived'; updatedAt: ISO-8601
+//
+// 4. locations/{locationId}  [public read, staff write]
+//    - id (== {locationId}), name 1..160, city 1..120, region 1..120
+//    - marketType: 'open_market' | 'supermarket_corridor' | 'hardware_hub'
+//    - active: bool
+//
+// 5. merchants/{merchantId}  [public read — business contact info only]
+//    - id (== {merchantId}), ownerUid (immutable, == creator uid)
+//    - businessName 1..160, city 1..120, phone 7..24 (digits/+/-/space/())
+//    - verificationStatus: 'pending' | 'verified' | 'suspended' (staff-only changes)
+//    - updatedAt: ISO-8601
+//
+// 6. shops/{shopId}  [public read, owning merchant or staff write]
+//    - id (== {shopId}), merchantId (immutable, must be owned by caller)
+//    - shopName 1..160, locationId 1..128, landmark 0..240, updatedAt ISO-8601
+//
+// 7. prices/{priceId}  [append-only ledger]
+//    - id (== {priceId}), productId, variantId, locationId (1..128),
+//      locationName 1..160
+//    - shopId?: string 1..128 (merchant sources only; shop must belong to merchantId)
+//    - merchantId?: string 1..128 (required for merchant sources; absent for community)
+//    - submitterUid: string (== request.auth.uid, immutable)
+//    - submitterRole: 'contributor' | 'merchant'
+//    - sourceType: 'community' | 'verified_merchant' | 'unverified_merchant'
+//    - pricePesewas: int (0 < x <= 100,000,000)
+//    - observedDate: 'YYYY-MM-DD' (real calendar date, not in the future)
+//    - observedAt: ISO-8601 string
+//    - status: 'active' | 'flagged' | 'archived' (created 'active'; staff-only changes)
+//
+// 8. price_reports/{reportId}  [reporter or staff]
+//    - id (== {reportId} == reporterUid + '_' + priceId), priceId, variantId
+//    - reporterUid (== request.auth.uid, immutable)
+//    - reason: 'typo_extreme' | 'outdated_shelf_tag' | 'wrong_pack_size' | 'fake_promo'
+//    - details: string 5..1000
+//    - status: 'open' -> 'upheld_archived' | 'dismissed' (staff only)
+//    - createdAt (immutable), updatedAt: ISO-8601 strings
+//
+// 9. moderation_actions/{actionId}  [staff-only, append-only audit log]
+//    - id (== {actionId}), actorUid (== request.auth.uid), actionType 1..64,
+//      targetCollection (known collection), targetId 1..128,
+//      reason 1..500, createdAt ISO-8601
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == resource.data.uid;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function onlyFieldsChanged(fields) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(fields);
+    }
+
+    function isBoundedString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOptionalBoundedString(data, field, minLen, maxLen) {
+      return !(field in data) || isBoundedString(data[field], minLen, maxLen);
+    }
+
+    function isValidId(val) {
+      return isBoundedString(val, 1, 128);
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() >= 5 &&
+        email.size() <= 160 &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    // ISO-8601 datetime string (format check only).
+    function isValidDateString(dateStr) {
+      return dateStr is string &&
+        dateStr.size() >= 19 &&
+        dateStr.size() <= 40 &&
+        dateStr.matches("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}.*Z?$");
+    }
+
+    // 'YYYY-MM-DD' calendar date (Africa/Accra == UTC). Format only.
+    function isValidCalendarDate(dateStr) {
+      return dateStr is string &&
+        dateStr.size() == 10 &&
+        dateStr.matches("^\\d{4}-\\d{2}-\\d{2}$");
+    }
+
+    // Logical check: a real date (timestamp.value rejects e.g. 2026-02-31)
+    // and not later than today in Africa/Accra (GMT+0).
+    function isObservedDateNotFuture(dateStr) {
+      return timestamp.value(dateStr + 'T00:00:00Z') <= request.time;
+    }
+
+    function isValidPhone(phone) {
+      return phone is string &&
+        phone.size() >= 7 &&
+        phone.size() <= 24 &&
+        phone.matches("^[0-9+() -]+$");
+    }
+
+    // ---------------------------------------------------------------
+    // Role helpers — custom claims OR locked-down users/{uid}.role.
+    // users/{uid}.role cannot be self-assigned to staff roles, so it is a
+    // trusted authority source.
+    // ---------------------------------------------------------------
+    function userDocPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+
+    function storedUserRole() {
+      let p = userDocPath(request.auth.uid);
+      return exists(p) ? get(p).data.role : null;
+    }
+
+    function isAdmin() {
+      return isAuthenticated() && (
+        request.auth.token.get('role', '') == 'administrator' ||
+        request.auth.token.get('admin', false) == true ||
+        storedUserRole() == 'administrator'
+      );
+    }
+
+    function isStaff() {
+      return isAuthenticated() && (
+        request.auth.token.get('role', '') in ['moderator', 'administrator'] ||
+        request.auth.token.get('admin', false) == true ||
+        storedUserRole() in ['moderator', 'administrator']
+      );
+    }
+
+    function merchantPath(merchantId) {
+      return /databases/$(database)/documents/merchants/$(merchantId);
+    }
+
+    function shopPath(shopId) {
+      return /databases/$(database)/documents/shops/$(shopId);
+    }
+
+    function pricePath(priceId) {
+      return /databases/$(database)/documents/prices/$(priceId);
+    }
+
+    function isMerchantOwner(merchantId) {
+      return isAuthenticated() &&
+        merchantId is string &&
+        exists(merchantPath(merchantId)) &&
+        get(merchantPath(merchantId)).data.ownerUid == request.auth.uid;
+    }
+
+    // ===============================================================
+    // Domain Validators (used in BOTH create and update)
+    // ===============================================================
+
+    function isValidUser(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'city', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'city', 'createdAt', 'updatedAt']) &&
+        data.uid == userId &&
+        isValidEmail(data.email) &&
+        isBoundedString(data.displayName, 1, 120) &&
+        data.role in ['public_user', 'contributor', 'merchant', 'moderator', 'administrator'] &&
+        isBoundedString(data.city, 0, 120) &&
+        isValidDateString(data.createdAt) &&
+        isValidDateString(data.updatedAt);
+    }
+
+    function isValidProduct(data, productId) {
+      return data.keys().hasAll(['id', 'name', 'brand', 'category', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'name', 'brand', 'category', 'status', 'mergedIntoProductId', 'createdAt', 'updatedAt']) &&
+        data.id == productId &&
+        isBoundedString(data.name, 1, 160) &&
+        isBoundedString(data.brand, 0, 120) &&
+        data.category in ['Grains & Staples', 'Cooking Oils & Dairy', 'Protein & Fresh', 'Building Materials', 'Household & LPG'] &&
+        data.status in ['active', 'merged_duplicate', 'archived'] &&
+        (!('mergedIntoProductId' in data) ||
+          (isValidId(data.mergedIntoProductId) && data.mergedIntoProductId != productId)) &&
+        isValidDateString(data.createdAt) &&
+        isValidDateString(data.updatedAt);
+    }
+
+    function isValidVariant(data, variantId) {
+      return data.keys().hasAll(['id', 'productId', 'productName', 'variantLabel', 'unitSize', 'barcodeOrCode', 'status', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'productId', 'productName', 'variantLabel', 'unitSize', 'barcodeOrCode', 'status', 'updatedAt']) &&
+        data.id == variantId &&
+        isValidId(data.productId) &&
+        isBoundedString(data.productName, 1, 160) &&
+        isBoundedString(data.variantLabel, 1, 160) &&
+        isBoundedString(data.unitSize, 1, 60) &&
+        isBoundedString(data.barcodeOrCode, 0, 64) &&
+        data.status in ['active', 'archived'] &&
+        isValidDateString(data.updatedAt);
+    }
+
+    function isValidLocation(data, locationId) {
+      return data.keys().hasAll(['id', 'name', 'city', 'region', 'marketType', 'active']) &&
+        data.keys().hasOnly(['id', 'name', 'city', 'region', 'marketType', 'active']) &&
+        data.id == locationId &&
+        isBoundedString(data.name, 1, 160) &&
+        isBoundedString(data.city, 1, 120) &&
+        isBoundedString(data.region, 1, 120) &&
+        data.marketType in ['open_market', 'supermarket_corridor', 'hardware_hub'] &&
+        data.active is bool;
+    }
+
+    function isValidMerchant(data, merchantId) {
+      return data.keys().hasAll(['id', 'ownerUid', 'businessName', 'city', 'phone', 'verificationStatus', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'ownerUid', 'businessName', 'city', 'phone', 'verificationStatus', 'updatedAt']) &&
+        data.id == merchantId &&
+        isValidId(data.ownerUid) &&
+        isBoundedString(data.businessName, 1, 160) &&
+        isBoundedString(data.city, 1, 120) &&
+        isValidPhone(data.phone) &&
+        data.verificationStatus in ['pending', 'verified', 'suspended'] &&
+        isValidDateString(data.updatedAt);
+    }
+
+    function isValidShop(data, shopId) {
+      return data.keys().hasAll(['id', 'merchantId', 'shopName', 'locationId', 'landmark', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'merchantId', 'shopName', 'locationId', 'landmark', 'updatedAt']) &&
+        data.id == shopId &&
+        isValidId(data.merchantId) &&
+        isBoundedString(data.shopName, 1, 160) &&
+        isValidId(data.locationId) &&
+        isBoundedString(data.landmark, 0, 240) &&
+        isValidDateString(data.updatedAt);
+    }
+
+    // Shape validation for the price ledger (create + moderation update).
+    function isValidPrice(data, priceId) {
+      return data.keys().hasAll(['id', 'productId', 'variantId', 'locationId', 'locationName',
+          'submitterUid', 'submitterRole', 'sourceType', 'pricePesewas', 'observedDate',
+          'observedAt', 'status']) &&
+        data.keys().hasOnly(['id', 'productId', 'variantId', 'locationId', 'locationName',
+          'shopId', 'merchantId', 'submitterUid', 'submitterRole', 'sourceType',
+          'pricePesewas', 'observedDate', 'observedAt', 'status']) &&
+        data.id == priceId &&
+        isValidId(data.productId) &&
+        isValidId(data.variantId) &&
+        isValidId(data.locationId) &&
+        isBoundedString(data.locationName, 1, 160) &&
+        isOptionalBoundedString(data, 'shopId', 1, 128) &&
+        isOptionalBoundedString(data, 'merchantId', 1, 128) &&
+        isValidId(data.submitterUid) &&
+        data.submitterRole in ['contributor', 'merchant'] &&
+        data.sourceType in ['community', 'verified_merchant', 'unverified_merchant'] &&
+        data.pricePesewas is int &&
+        data.pricePesewas > 0 &&
+        data.pricePesewas <= 100000000 &&
+        isValidCalendarDate(data.observedDate) &&
+        isValidDateString(data.observedAt) &&
+        data.status in ['active', 'flagged', 'archived'];
+    }
+
+    // Provenance checks on create: prevents spoofing merchant badges.
+    function isValidPriceProvenance(data) {
+      return (
+          data.sourceType == 'community' &&
+          !('merchantId' in data) &&
+          !('shopId' in data)
+        ) || (
+          data.sourceType == 'verified_merchant' &&
+          data.submitterRole == 'merchant' &&
+          'merchantId' in data &&
+          isMerchantOwner(data.merchantId) &&
+          get(merchantPath(data.merchantId)).data.verificationStatus == 'verified' &&
+          isValidPriceShopLink(data)
+        ) || (
+          data.sourceType == 'unverified_merchant' &&
+          data.submitterRole == 'merchant' &&
+          'merchantId' in data &&
+          isMerchantOwner(data.merchantId) &&
+          isValidPriceShopLink(data)
+        );
+    }
+
+    // If a shopId is supplied it must exist and belong to the same merchant.
+    function isValidPriceShopLink(data) {
+      return !('shopId' in data) || (
+        exists(shopPath(data.shopId)) &&
+        get(shopPath(data.shopId)).data.merchantId == data.merchantId
+      );
+    }
+
+    function isValidReport(data, reportId) {
+      return data.keys().hasAll(['id', 'priceId', 'variantId', 'reporterUid', 'reason', 'details', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'priceId', 'variantId', 'reporterUid', 'reason', 'details', 'status', 'createdAt', 'updatedAt']) &&
+        data.id == reportId &&
+        isValidId(data.priceId) &&
+        isValidId(data.variantId) &&
+        isValidId(data.reporterUid) &&
+        data.reason in ['typo_extreme', 'outdated_shelf_tag', 'wrong_pack_size', 'fake_promo'] &&
+        isBoundedString(data.details, 5, 1000) &&
+        data.status in ['open', 'upheld_archived', 'dismissed'] &&
+        isValidDateString(data.createdAt) &&
+        isValidDateString(data.updatedAt);
+    }
+
+    function isValidModerationAction(data, actionId) {
+      return data.keys().hasAll(['id', 'actorUid', 'actionType', 'targetCollection', 'targetId', 'reason', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'actorUid', 'actionType', 'targetCollection', 'targetId', 'reason', 'createdAt']) &&
+        data.id == actionId &&
+        isValidId(data.actorUid) &&
+        isBoundedString(data.actionType, 1, 64) &&
+        data.targetCollection in ['users', 'products', 'product_variants', 'locations', 'merchants',
+          'shops', 'prices', 'price_reports'] &&
+        isValidId(data.targetId) &&
+        isBoundedString(data.reason, 1, 500) &&
+        isValidDateString(data.createdAt);
+    }
+
+    // ===============================================================
+    // users/{uid} — PII: owner or staff only
+    // ===============================================================
+    match /users/{uid} {
+      allow read: if isOwner(uid) || isStaff();
+
+      // Self-registration only, never with a privileged role.
+      allow create: if isOwner(uid) &&
+        uidUnchanged() &&
+        isValidUser(request.resource.data, uid) &&
+        request.resource.data.role in ['public_user', 'contributor', 'merchant'];
+
+      // Owner: profile fields only (role/uid/createdAt locked).
+      // Administrator: may manage roles, but uid/createdAt stay immutable.
+      allow update: if isAuthenticated() &&
+        isValidUser(request.resource.data, uid) &&
+        uidNotModified() &&
+        areImmutableFieldsUnchanged(['uid', 'createdAt']) &&
+        (
+          (isOwner(uid) && areImmutableFieldsUnchanged(['role'])) ||
+          isAdmin()
+        );
+
+      allow delete: if false;
+    }
+
+    // ===============================================================
+    // Catalogue — public read, staff write
+    // ===============================================================
+    match /products/{productId} {
+      allow read: if true;
+      allow create: if isStaff() && isValidProduct(request.resource.data, productId);
+      allow update: if isStaff() &&
+        isValidProduct(request.resource.data, productId) &&
+        areImmutableFieldsUnchanged(['id', 'createdAt']);
+      allow delete: if false;
+    }
+
+    match /product_variants/{variantId} {
+      allow read: if true;
+      allow create: if isStaff() && isValidVariant(request.resource.data, variantId);
+      allow update: if isStaff() &&
+        isValidVariant(request.resource.data, variantId) &&
+        areImmutableFieldsUnchanged(['id']);
+      allow delete: if false;
+    }
+
+    match /locations/{locationId} {
+      allow read: if true;
+      allow create: if isStaff() && isValidLocation(request.resource.data, locationId);
+      allow update: if isStaff() &&
+        isValidLocation(request.resource.data, locationId) &&
+        areImmutableFieldsUnchanged(['id']);
+      allow delete: if false;
+    }
+
+    // ===============================================================
+    // merchants/{merchantId} — public business profile
+    // ===============================================================
+    match /merchants/{merchantId} {
+      allow read: if true;
+
+      // Owner registers a 'pending' profile only.
+      allow create: if isAuthenticated() &&
+        isValidMerchant(request.resource.data, merchantId) &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        request.resource.data.verificationStatus == 'pending';
+
+      allow update: if isAuthenticated() &&
+        isValidMerchant(request.resource.data, merchantId) &&
+        areImmutableFieldsUnchanged(['id', 'ownerUid']) &&
+        (
+          // Owner: contact details only; cannot touch verificationStatus.
+          (resource.data.ownerUid == request.auth.uid &&
+            onlyFieldsChanged(['businessName', 'city', 'phone', 'updatedAt'])) ||
+          // Staff: verification decision only.
+          (isStaff() &&
+            onlyFieldsChanged(['verificationStatus', 'updatedAt']))
+        );
+
+      allow delete: if false;
+    }
+
+    // ===============================================================
+    // shops/{shopId} — public read, owning merchant or staff write
+    // ===============================================================
+    match /shops/{shopId} {
+      allow read: if true;
+
+      allow create: if isAuthenticated() &&
+        isValidShop(request.resource.data, shopId) &&
+        exists(merchantPath(request.resource.data.merchantId)) &&
+        (isMerchantOwner(request.resource.data.merchantId) || isStaff());
+
+      allow update: if isAuthenticated() &&
+        isValidShop(request.resource.data, shopId) &&
+        areImmutableFieldsUnchanged(['id', 'merchantId']) &&
+        (isMerchantOwner(resource.data.merchantId) || isStaff());
+
+      allow delete: if false;
+    }
+
+    // ===============================================================
+    // prices/{priceId} — append-only ledger
+    // ===============================================================
+    match /prices/{priceId} {
+      // Supports: where('status', 'in', ['active', 'flagged']).limit(300)
+      allow read: if resource.data.status in ['active', 'flagged'] || isStaff();
+
+      allow create: if isAuthenticated() &&
+        isValidPrice(request.resource.data, priceId) &&
+        request.resource.data.submitterUid == request.auth.uid &&
+        request.resource.data.status == 'active' &&
+        isObservedDateNotFuture(request.resource.data.observedDate) &&
+        isValidPriceProvenance(request.resource.data);
+
+      // Moderation: status is the ONLY mutable field.
+      allow update: if isStaff() &&
+        isValidPrice(request.resource.data, priceId) &&
+        onlyFieldsChanged(['status']) &&
+        request.resource.data.status in ['active', 'flagged', 'archived'];
+
+      allow delete: if false;
+    }
+
+    // ===============================================================
+    // price_reports/{reportId} — reporter or staff
+    // ===============================================================
+    match /price_reports/{reportId} {
+      // Reporter (owner) or staff may read existing reports.
+      allow get: if isAuthenticated() && (
+        (resource == null && reportId.matches('^' + request.auth.uid + '_.*')) ||
+        (resource != null && resource.data.reporterUid == request.auth.uid) ||
+        isStaff()
+      );
+      allow list: if isAuthenticated() && (
+        resource.data.reporterUid == request.auth.uid || isStaff()
+      );
+
+      // Deterministic ID (reporterUid_priceId) => one report per user per price;
+      // re-submitting becomes an update, which non-staff cannot perform.
+      allow create: if isAuthenticated() &&
+        isValidReport(request.resource.data, reportId) &&
+        request.resource.data.reporterUid == request.auth.uid &&
+        reportId == request.auth.uid + '_' + request.resource.data.priceId &&
+        request.resource.data.status == 'open' &&
+        exists(pricePath(request.resource.data.priceId)) &&
+        get(pricePath(request.resource.data.priceId)).data.variantId == request.resource.data.variantId;
+
+      // Staff resolution: open -> upheld_archived | dismissed.
+      allow update: if isStaff() &&
+        isValidReport(request.resource.data, reportId) &&
+        onlyFieldsChanged(['status', 'updatedAt']) &&
+        resource.data.status == 'open' &&
+        request.resource.data.status in ['upheld_archived', 'dismissed'];
+
+      allow delete: if false;
+    }
+
+    // ===============================================================
+    // moderation_actions/{actionId} — staff-only append-only audit log
+    // ===============================================================
+    match /moderation_actions/{actionId} {
+      allow read: if isStaff();
+      allow create: if isStaff() &&
+        isValidModerationAction(request.resource.data, actionId) &&
+        request.resource.data.actorUid == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    // ===============================================================
+    // Default deny
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

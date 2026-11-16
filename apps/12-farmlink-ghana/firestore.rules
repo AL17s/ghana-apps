@@ -1,0 +1,292 @@
+rules_version = '2';
+
+// ===============================================================
+// Data Model — FarmLink Ghana (App #12)
+// ===============================================================
+// Money = integer pesewas per ONE unit. Dates = ISO strings / YYYY-MM-DD (Africa/Accra, GMT+0).
+// Roles live in users/{uid}.role; sign-up can only choose farmer or buyer.
+// Staff = moderator | administrator. Suspended users can read public data, never write.
+//
+// users/{uid}                  owner or staff read. Owner edits name only.
+// crops/{id}                   public read, administrator write (the crop catalogue).
+// price_sources/{id}           public read, administrator write.
+// market_prices/{id}           public read. STAFF create only, append-only, from an ACTIVE source.
+// farmers/{uid}                public read (no phone number is stored). Owner edits profile and may
+//                              ask for verification (unverified -> pending). Staff set verified/suspended.
+// produce_listings/{id}        public read. Farmer creates draft/active; moves status along the table
+//                              in farmEngine.ts. Staff hide, restore and expire. Sold is final.
+// enquiries/{id}               buyer creates on an ACTIVE listing. Farmer replies. Buyer or farmer closes.
+//                              Read: buyer, that farmer, staff.
+// saved_listings/{buyer_listing}   owner only.
+// farm_records/{id}            PRIVATE to the farmer who wrote it (not even staff can read).
+// moderation_actions/{id}      staff-only append-only audit log.
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- helpers ----------
+    function signedIn() { return request.auth != null; }
+    function userPath(uid) { return /databases/$(database)/documents/users/$(uid); }
+    function hasProfile() { return signedIn() && exists(userPath(request.auth.uid)); }
+    function me() { return get(userPath(request.auth.uid)).data; }
+    function isActive() { return hasProfile() && me().status == 'active'; }
+    function isFarmer() { return isActive() && me().role == 'farmer'; }
+    function isBuyer() { return isActive() && me().role == 'buyer'; }
+    function isStaff() { return isActive() && me().role in ['moderator', 'administrator']; }
+    function isAdmin() { return isActive() && me().role == 'administrator'; }
+
+    function str(v, lo, hi) { return v is string && v.size() >= lo && v.size() <= hi; }
+    function iso(v) { return v is string && v.size() >= 20 && v.size() <= 32; }
+    function day(v) { return v is string && v.size() == 10; }
+    function posInt(v, hi) { return v is int && v > 0 && v <= hi; }
+    function unit(v) { return v in ['kg', 'bag', 'crate', 'bunch', 'tonne', 'piece']; }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+
+    // ---------- users ----------
+    match /users/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isStaff());
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'status', 'createdAt', 'updatedAt'])
+        && request.resource.data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'status', 'createdAt', 'updatedAt'])
+        && request.resource.data.uid == uid
+        && str(request.resource.data.email, 5, 160)
+        && str(request.resource.data.displayName, 1, 120)
+        && request.resource.data.role in ['farmer', 'buyer']
+        && request.resource.data.status == 'active'
+        && iso(request.resource.data.createdAt)
+        && iso(request.resource.data.updatedAt);
+      allow update: if signedIn() && (
+        (request.auth.uid == uid && isActive()
+          && changed().hasOnly(['displayName', 'updatedAt'])
+          && str(request.resource.data.displayName, 1, 120))
+        ||
+        (isAdmin() && request.auth.uid != uid
+          && changed().hasOnly(['status', 'updatedAt'])
+          && request.resource.data.status in ['active', 'suspended'])
+      );
+      allow delete: if false;
+    }
+
+    // ---------- crop catalogue ----------
+    match /crops/{id} {
+      allow read: if true;
+      allow create: if isAdmin()
+        && request.resource.data.keys().hasOnly(['id', 'name', 'defaultUnit', 'active'])
+        && request.resource.data.keys().hasAll(['id', 'name', 'defaultUnit', 'active'])
+        && request.resource.data.id == id
+        && str(request.resource.data.name, 2, 60)
+        && unit(request.resource.data.defaultUnit)
+        && request.resource.data.active is bool;
+      allow update: if isAdmin()
+        && changed().hasOnly(['name', 'defaultUnit', 'active'])
+        && str(request.resource.data.name, 2, 60)
+        && unit(request.resource.data.defaultUnit)
+        && request.resource.data.active is bool;
+      allow delete: if false;
+    }
+
+    // ---------- market price sources ----------
+    match /price_sources/{id} {
+      allow read: if true;
+      allow create: if isAdmin()
+        && request.resource.data.keys().hasOnly(['id', 'name', 'kind', 'active'])
+        && request.resource.data.keys().hasAll(['id', 'name', 'kind', 'active'])
+        && request.resource.data.id == id
+        && str(request.resource.data.name, 2, 100)
+        && request.resource.data.kind in ['survey', 'ministry', 'market_association', 'community']
+        && request.resource.data.active is bool;
+      allow update: if isAdmin()
+        && changed().hasOnly(['name', 'active'])
+        && str(request.resource.data.name, 2, 100)
+        && request.resource.data.active is bool;
+      allow delete: if false;
+    }
+
+    // ---------- market prices (append-only, always with a source and a date) ----------
+    match /market_prices/{id} {
+      allow read: if true;
+      allow create: if isStaff()
+        && request.resource.data.keys().hasOnly(['id', 'cropId', 'region', 'market', 'unit', 'pricePesewas', 'sourceId', 'observedOn', 'createdBy', 'createdAt'])
+        && request.resource.data.keys().hasAll(['id', 'cropId', 'region', 'market', 'unit', 'pricePesewas', 'sourceId', 'observedOn', 'createdBy', 'createdAt'])
+        && request.resource.data.id == id
+        && request.resource.data.createdBy == request.auth.uid
+        && exists(/databases/$(database)/documents/crops/$(request.resource.data.cropId))
+        && exists(/databases/$(database)/documents/price_sources/$(request.resource.data.sourceId))
+        && get(/databases/$(database)/documents/price_sources/$(request.resource.data.sourceId)).data.active == true
+        && str(request.resource.data.region, 2, 60)
+        && str(request.resource.data.market, 2, 80)
+        && unit(request.resource.data.unit)
+        && posInt(request.resource.data.pricePesewas, 100000000)
+        && day(request.resource.data.observedOn)
+        && iso(request.resource.data.createdAt);
+      allow update, delete: if false;
+    }
+
+    // ---------- farmers ----------
+    match /farmers/{id} {
+      allow read: if true;
+      allow create: if isFarmer() && request.auth.uid == id
+        && request.resource.data.keys().hasOnly(['id', 'ownerUid', 'farmName', 'region', 'district', 'cropIds', 'bio', 'verificationStatus', 'createdAt', 'updatedAt'])
+        && request.resource.data.keys().hasAll(['id', 'ownerUid', 'farmName', 'region', 'district', 'cropIds', 'bio', 'verificationStatus', 'createdAt', 'updatedAt'])
+        && request.resource.data.id == id
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.verificationStatus == 'unverified'
+        && str(request.resource.data.farmName, 2, 120)
+        && str(request.resource.data.region, 2, 60)
+        && str(request.resource.data.district, 2, 80)
+        && str(request.resource.data.bio, 0, 600)
+        && request.resource.data.cropIds is list && request.resource.data.cropIds.size() >= 1 && request.resource.data.cropIds.size() <= 10
+        && iso(request.resource.data.createdAt)
+        && iso(request.resource.data.updatedAt);
+      allow update: if (
+        isFarmer() && resource.data.ownerUid == request.auth.uid
+        && resource.data.verificationStatus != 'suspended'
+        && changed().hasOnly(['farmName', 'region', 'district', 'cropIds', 'bio', 'verificationStatus', 'updatedAt'])
+        && str(request.resource.data.farmName, 2, 120)
+        && str(request.resource.data.region, 2, 60)
+        && str(request.resource.data.district, 2, 80)
+        && str(request.resource.data.bio, 0, 600)
+        && request.resource.data.cropIds is list && request.resource.data.cropIds.size() >= 1 && request.resource.data.cropIds.size() <= 10
+        && (!changed().hasAny(['verificationStatus'])
+            || (resource.data.verificationStatus == 'unverified' && request.resource.data.verificationStatus == 'pending'))
+      ) || (
+        isStaff()
+        && changed().hasOnly(['verificationStatus', 'updatedAt'])
+        && request.resource.data.verificationStatus in ['unverified', 'pending', 'verified', 'suspended']
+      );
+      allow delete: if false;
+    }
+
+    // ---------- produce listings ----------
+    match /produce_listings/{id} {
+      allow read: if true;
+      allow create: if isFarmer()
+        && exists(/databases/$(database)/documents/farmers/$(request.auth.uid))
+        && get(/databases/$(database)/documents/farmers/$(request.auth.uid)).data.verificationStatus != 'suspended'
+        && request.resource.data.keys().hasOnly(['id', 'farmerId', 'cropId', 'quantity', 'unit', 'harvestDate', 'region', 'location', 'askingPesewasPerUnit', 'status', 'note', 'createdAt', 'updatedAt'])
+        && request.resource.data.keys().hasAll(['id', 'farmerId', 'cropId', 'quantity', 'unit', 'harvestDate', 'region', 'location', 'askingPesewasPerUnit', 'status', 'note', 'createdAt', 'updatedAt'])
+        && request.resource.data.id == id
+        && request.resource.data.farmerId == request.auth.uid
+        && exists(/databases/$(database)/documents/crops/$(request.resource.data.cropId))
+        && get(/databases/$(database)/documents/crops/$(request.resource.data.cropId)).data.active == true
+        && posInt(request.resource.data.quantity, 1000000)
+        && unit(request.resource.data.unit)
+        && day(request.resource.data.harvestDate)
+        && str(request.resource.data.region, 2, 60)
+        && str(request.resource.data.location, 2, 120)
+        && posInt(request.resource.data.askingPesewasPerUnit, 100000000)
+        && request.resource.data.status in ['draft', 'active']
+        && str(request.resource.data.note, 0, 300)
+        && iso(request.resource.data.createdAt)
+        && iso(request.resource.data.updatedAt);
+      allow update: if (
+        // The farmer edits quantity, price, date or note, and moves status along the allowed table.
+        isFarmer() && resource.data.farmerId == request.auth.uid
+        && resource.data.status in ['draft', 'active', 'reserved', 'expired']
+        && changed().hasOnly(['quantity', 'askingPesewasPerUnit', 'harvestDate', 'note', 'status', 'updatedAt'])
+        && posInt(request.resource.data.quantity, 1000000)
+        && posInt(request.resource.data.askingPesewasPerUnit, 100000000)
+        && day(request.resource.data.harvestDate)
+        && str(request.resource.data.note, 0, 300)
+        && (!changed().hasAny(['status']) || (
+          (resource.data.status == 'draft' && request.resource.data.status == 'active')
+          || (resource.data.status == 'active' && request.resource.data.status in ['draft', 'reserved', 'sold'])
+          || (resource.data.status == 'reserved' && request.resource.data.status in ['active', 'sold'])
+          || (resource.data.status == 'expired' && request.resource.data.status == 'active')
+        ))
+      ) || (
+        // Staff hide, restore and expire. A sold listing is final.
+        isStaff()
+        && changed().hasOnly(['status', 'updatedAt'])
+        && (
+          (request.resource.data.status == 'hidden' && !(resource.data.status in ['sold', 'hidden']))
+          || (resource.data.status == 'hidden' && request.resource.data.status == 'active')
+          || (resource.data.status == 'active' && request.resource.data.status == 'expired')
+        )
+      );
+      allow delete: if false;
+    }
+
+    // ---------- enquiries ----------
+    match /enquiries/{id} {
+      allow read: if signedIn() && (resource.data.buyerUid == request.auth.uid
+        || resource.data.farmerId == request.auth.uid || isStaff());
+      allow create: if isBuyer()
+        && request.resource.data.keys().hasOnly(['id', 'listingId', 'farmerId', 'buyerUid', 'message', 'quantityWanted', 'status', 'createdAt', 'updatedAt'])
+        && request.resource.data.keys().hasAll(['id', 'listingId', 'farmerId', 'buyerUid', 'message', 'quantityWanted', 'status', 'createdAt', 'updatedAt'])
+        && request.resource.data.id == id
+        && request.resource.data.buyerUid == request.auth.uid
+        && exists(/databases/$(database)/documents/produce_listings/$(request.resource.data.listingId))
+        && get(/databases/$(database)/documents/produce_listings/$(request.resource.data.listingId)).data.status == 'active'
+        && request.resource.data.farmerId == get(/databases/$(database)/documents/produce_listings/$(request.resource.data.listingId)).data.farmerId
+        && exists(/databases/$(database)/documents/farmers/$(request.resource.data.farmerId))
+        && get(/databases/$(database)/documents/farmers/$(request.resource.data.farmerId)).data.verificationStatus != 'suspended'
+        && str(request.resource.data.message, 5, 500)
+        && posInt(request.resource.data.quantityWanted, 1000000)
+        && request.resource.data.status == 'open'
+        && iso(request.resource.data.createdAt)
+        && iso(request.resource.data.updatedAt);
+      allow update: if (
+        isFarmer() && resource.data.farmerId == request.auth.uid
+        && resource.data.status == 'open' && request.resource.data.status == 'replied'
+        && changed().hasOnly(['status', 'reply', 'repliedAt', 'updatedAt'])
+        && str(request.resource.data.reply, 1, 500)
+        && iso(request.resource.data.repliedAt)
+      ) || (
+        isActive() && (resource.data.buyerUid == request.auth.uid || resource.data.farmerId == request.auth.uid)
+        && resource.data.status in ['open', 'replied'] && request.resource.data.status == 'closed'
+        && changed().hasOnly(['status', 'updatedAt'])
+      );
+      allow delete: if false;
+    }
+
+    // ---------- saved listings (id == buyerUid_listingId) ----------
+    match /saved_listings/{id} {
+      allow read: if signedIn() && resource.data.buyerUid == request.auth.uid;
+      allow create: if isBuyer()
+        && request.resource.data.keys().hasOnly(['id', 'buyerUid', 'listingId', 'createdAt'])
+        && request.resource.data.keys().hasAll(['id', 'buyerUid', 'listingId', 'createdAt'])
+        && request.resource.data.id == id
+        && request.resource.data.buyerUid == request.auth.uid
+        && id == request.auth.uid + '_' + request.resource.data.listingId
+        && iso(request.resource.data.createdAt);
+      allow update: if false;
+      allow delete: if signedIn() && resource.data.buyerUid == request.auth.uid;
+    }
+
+    // ---------- farm records (private to the farmer) ----------
+    match /farm_records/{id} {
+      allow read: if signedIn() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isFarmer()
+        && request.resource.data.keys().hasOnly(['id', 'ownerUid', 'recordType', 'cropId', 'date', 'amountPesewas', 'note', 'createdAt'])
+        && request.resource.data.keys().hasAll(['id', 'ownerUid', 'recordType', 'cropId', 'date', 'amountPesewas', 'note', 'createdAt'])
+        && request.resource.data.id == id
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.recordType in ['planting', 'input_cost', 'harvest', 'sale']
+        && str(request.resource.data.cropId, 1, 64)
+        && day(request.resource.data.date)
+        && request.resource.data.amountPesewas is int && request.resource.data.amountPesewas >= 0 && request.resource.data.amountPesewas <= 100000000
+        && str(request.resource.data.note, 0, 300)
+        && iso(request.resource.data.createdAt);
+      allow update: if false;
+      allow delete: if signedIn() && resource.data.ownerUid == request.auth.uid;
+    }
+
+    // ---------- moderation audit log (append-only) ----------
+    match /moderation_actions/{id} {
+      allow read: if isStaff();
+      allow create: if isStaff()
+        && request.resource.data.keys().hasOnly(['id', 'actorUid', 'actionType', 'targetCollection', 'targetId', 'reason', 'createdAt'])
+        && request.resource.data.keys().hasAll(['id', 'actorUid', 'actionType', 'targetCollection', 'targetId', 'reason', 'createdAt'])
+        && request.resource.data.id == id
+        && request.resource.data.actorUid == request.auth.uid
+        && str(request.resource.data.actionType, 1, 64)
+        && request.resource.data.targetCollection in ['farmers', 'produce_listings', 'market_prices', 'price_sources', 'crops', 'users']
+        && str(request.resource.data.targetId, 1, 128)
+        && str(request.resource.data.reason, 1, 500)
+        && iso(request.resource.data.createdAt);
+      allow update, delete: if false;
+    }
+  }
+}

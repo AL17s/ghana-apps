@@ -1,0 +1,283 @@
+rules_version = '2';
+
+// ===============================================================
+// Data Model — ArtisanGH (App #11)
+// ===============================================================
+// Money = integer pesewas. Dates = ISO-8601 strings (Africa/Accra, GMT+0).
+// Roles live in users/{uid}.role and can never be self-assigned beyond
+// 'customer' or 'professional'. Staff = 'moderator' | 'administrator'.
+// Suspended accounts (users/{uid}.status == 'suspended') can read public
+// data but cannot write anything.
+//
+// users/{uid}                     owner or staff read. Owner edits name/city only.
+// service_categories/{id}         public read, administrator write.
+// professionals/{uid}             public read. Owner edits profile; may move
+//                                 verificationStatus unverified -> pending ONLY.
+//                                 Staff alone set verified / suspended.
+// verification_records/{uid}      owner create once; owner + staff read; staff decide.
+// quotes/{quoteId}                customer creates (no price). Assigned professional
+//                                 prices it. Customer accepts or declines.
+// bookings/{quoteId}              customer creates from an ACCEPTED quote at the quoted
+//                                 price. Professional: booked -> in_progress ->
+//                                 completed_by_pro. Customer alone: -> confirmed.
+// reviews/{bookingId}             customer creates once, only after 'confirmed'.
+//                                 Staff may hide. Public sees visible reviews only.
+// complaints/{id}                 any active user files; reporter + staff read; staff close.
+// moderation_actions/{id}         staff-only append-only audit log.
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- helpers ----------
+    function signedIn() { return request.auth != null; }
+    function userPath(uid) { return /databases/$(database)/documents/users/$(uid); }
+    function hasProfile() { return signedIn() && exists(userPath(request.auth.uid)); }
+    function me() { return get(userPath(request.auth.uid)).data; }
+    function isActive() { return hasProfile() && me().status == 'active'; }
+    function isCustomer() { return isActive() && me().role == 'customer'; }
+    function isProUser() { return isActive() && me().role == 'professional'; }
+    function isStaff() { return isActive() && me().role in ['moderator', 'administrator']; }
+    function isAdmin() { return isActive() && me().role == 'administrator'; }
+
+    function str(v, lo, hi) { return v is string && v.size() >= lo && v.size() <= hi; }
+    function iso(v) { return v is string && v.size() >= 20 && v.size() <= 32; }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+
+    // ---------- users ----------
+    match /users/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isStaff());
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'status', 'city', 'createdAt', 'updatedAt'])
+        && request.resource.data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'status', 'city', 'createdAt', 'updatedAt'])
+        && request.resource.data.uid == uid
+        && str(request.resource.data.email, 5, 160)
+        && str(request.resource.data.displayName, 1, 120)
+        && request.resource.data.role in ['customer', 'professional']
+        && request.resource.data.status == 'active'
+        && str(request.resource.data.city, 0, 120)
+        && iso(request.resource.data.createdAt)
+        && iso(request.resource.data.updatedAt);
+      // Owner: name, city only. Administrator: suspend or reactivate someone else.
+      allow update: if signedIn() && (
+        (request.auth.uid == uid && isActive()
+          && changed().hasOnly(['displayName', 'city', 'updatedAt'])
+          && str(request.resource.data.displayName, 1, 120)
+          && str(request.resource.data.city, 0, 120))
+        ||
+        (isAdmin() && request.auth.uid != uid
+          && changed().hasOnly(['status', 'updatedAt'])
+          && request.resource.data.status in ['active', 'suspended'])
+      );
+      allow delete: if false;
+    }
+
+    // ---------- service categories ----------
+    match /service_categories/{id} {
+      allow read: if true;
+      allow create: if isAdmin()
+        && request.resource.data.keys().hasOnly(['id', 'name', 'active'])
+        && request.resource.data.id == id
+        && str(request.resource.data.name, 2, 60)
+        && request.resource.data.active is bool;
+      allow update: if isAdmin()
+        && changed().hasOnly(['name', 'active'])
+        && str(request.resource.data.name, 2, 60)
+        && request.resource.data.active is bool;
+      allow delete: if false;
+    }
+
+    // ---------- professionals ----------
+    match /professionals/{id} {
+      allow read: if true;
+      allow create: if isProUser() && request.auth.uid == id
+        && request.resource.data.keys().hasOnly(['id', 'ownerUid', 'businessName', 'bio', 'categoryIds', 'areas', 'phone', 'verificationStatus', 'createdAt', 'updatedAt'])
+        && request.resource.data.keys().hasAll(['id', 'ownerUid', 'businessName', 'bio', 'categoryIds', 'areas', 'phone', 'verificationStatus', 'createdAt', 'updatedAt'])
+        && request.resource.data.id == id
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.verificationStatus == 'unverified'
+        && str(request.resource.data.businessName, 2, 120)
+        && str(request.resource.data.bio, 0, 600)
+        && str(request.resource.data.phone, 7, 24)
+        && request.resource.data.categoryIds is list && request.resource.data.categoryIds.size() >= 1 && request.resource.data.categoryIds.size() <= 5
+        && request.resource.data.areas is list && request.resource.data.areas.size() >= 1 && request.resource.data.areas.size() <= 10
+        && iso(request.resource.data.createdAt)
+        && iso(request.resource.data.updatedAt);
+      allow update: if (
+        // Owner edits the profile. The only status move allowed is unverified -> pending.
+        isProUser() && resource.data.ownerUid == request.auth.uid
+        && resource.data.verificationStatus != 'suspended'
+        && changed().hasOnly(['businessName', 'bio', 'categoryIds', 'areas', 'phone', 'verificationStatus', 'updatedAt'])
+        && str(request.resource.data.businessName, 2, 120)
+        && str(request.resource.data.bio, 0, 600)
+        && str(request.resource.data.phone, 7, 24)
+        && request.resource.data.categoryIds is list && request.resource.data.categoryIds.size() >= 1 && request.resource.data.categoryIds.size() <= 5
+        && request.resource.data.areas is list && request.resource.data.areas.size() >= 1 && request.resource.data.areas.size() <= 10
+        && (!changed().hasAny(['verificationStatus'])
+            || (resource.data.verificationStatus == 'unverified' && request.resource.data.verificationStatus == 'pending'))
+      ) || (
+        // Staff decide verification.
+        isStaff()
+        && changed().hasOnly(['verificationStatus', 'updatedAt'])
+        && request.resource.data.verificationStatus in ['unverified', 'pending', 'verified', 'suspended']
+      );
+      allow delete: if false;
+    }
+
+    // ---------- verification records ----------
+    match /verification_records/{id} {
+      allow read: if signedIn() && (resource.data.ownerUid == request.auth.uid || isStaff());
+      allow create: if isProUser() && request.auth.uid == id
+        && exists(/databases/$(database)/documents/professionals/$(id))
+        && request.resource.data.keys().hasOnly(['id', 'professionalId', 'ownerUid', 'idType', 'referenceNote', 'status', 'createdAt', 'updatedAt'])
+        && request.resource.data.keys().hasAll(['id', 'professionalId', 'ownerUid', 'idType', 'referenceNote', 'status', 'createdAt', 'updatedAt'])
+        && request.resource.data.id == id
+        && request.resource.data.professionalId == id
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.idType in ['ghana_card', 'drivers_licence', 'business_registration']
+        && str(request.resource.data.referenceNote, 3, 300)
+        && request.resource.data.status == 'pending'
+        && iso(request.resource.data.createdAt)
+        && iso(request.resource.data.updatedAt);
+      allow update: if isStaff()
+        && changed().hasOnly(['status', 'reviewedBy', 'updatedAt'])
+        && request.resource.data.status in ['approved', 'rejected']
+        && request.resource.data.reviewedBy == request.auth.uid;
+      allow delete: if false;
+    }
+
+    // ---------- quotes ----------
+    match /quotes/{id} {
+      allow read: if signedIn() && (resource.data.customerUid == request.auth.uid
+        || resource.data.professionalId == request.auth.uid || isStaff());
+      allow create: if isCustomer()
+        && request.resource.data.keys().hasOnly(['id', 'customerUid', 'professionalId', 'categoryId', 'problem', 'area', 'status', 'createdAt', 'updatedAt'])
+        && request.resource.data.keys().hasAll(['id', 'customerUid', 'professionalId', 'categoryId', 'problem', 'area', 'status', 'createdAt', 'updatedAt'])
+        && request.resource.data.id == id
+        && request.resource.data.customerUid == request.auth.uid
+        && request.resource.data.status == 'requested'
+        && str(request.resource.data.problem, 5, 1000)
+        && str(request.resource.data.area, 2, 80)
+        && exists(/databases/$(database)/documents/professionals/$(request.resource.data.professionalId))
+        && get(/databases/$(database)/documents/professionals/$(request.resource.data.professionalId)).data.verificationStatus != 'suspended'
+        && request.resource.data.categoryId in get(/databases/$(database)/documents/professionals/$(request.resource.data.professionalId)).data.categoryIds
+        && iso(request.resource.data.createdAt)
+        && iso(request.resource.data.updatedAt);
+      allow update: if (
+        // The assigned professional prices a request.
+        isProUser() && resource.data.professionalId == request.auth.uid
+        && resource.data.status == 'requested'
+        && request.resource.data.status == 'quoted'
+        && changed().hasOnly(['status', 'amountPesewas', 'note', 'updatedAt'])
+        && request.resource.data.amountPesewas is int
+        && request.resource.data.amountPesewas > 0
+        && request.resource.data.amountPesewas <= 100000000
+        && (!('note' in request.resource.data) || str(request.resource.data.note, 0, 300))
+      ) || (
+        // The customer accepts or declines a priced quote.
+        isCustomer() && resource.data.customerUid == request.auth.uid
+        && resource.data.status == 'quoted'
+        && request.resource.data.status in ['accepted', 'declined']
+        && changed().hasOnly(['status', 'updatedAt'])
+      );
+      allow delete: if false;
+    }
+
+    // ---------- bookings (id == quoteId) ----------
+    match /bookings/{id} {
+      allow read: if signedIn() && (resource.data.customerUid == request.auth.uid
+        || resource.data.professionalId == request.auth.uid || isStaff());
+      allow create: if isCustomer()
+        && exists(/databases/$(database)/documents/quotes/$(id))
+        && request.resource.data.keys().hasOnly(['id', 'quoteId', 'customerUid', 'professionalId', 'agreedPesewas', 'status', 'createdAt', 'updatedAt'])
+        && request.resource.data.keys().hasAll(['id', 'quoteId', 'customerUid', 'professionalId', 'agreedPesewas', 'status', 'createdAt', 'updatedAt'])
+        && request.resource.data.id == id
+        && request.resource.data.quoteId == id
+        && request.resource.data.customerUid == request.auth.uid
+        && get(/databases/$(database)/documents/quotes/$(id)).data.customerUid == request.auth.uid
+        && get(/databases/$(database)/documents/quotes/$(id)).data.status == 'accepted'
+        && request.resource.data.professionalId == get(/databases/$(database)/documents/quotes/$(id)).data.professionalId
+        && request.resource.data.agreedPesewas == get(/databases/$(database)/documents/quotes/$(id)).data.amountPesewas
+        && request.resource.data.status == 'booked'
+        && iso(request.resource.data.createdAt)
+        && iso(request.resource.data.updatedAt);
+      allow update: if (
+        isProUser() && resource.data.professionalId == request.auth.uid
+        && changed().hasOnly(['status', 'updatedAt'])
+        && ((resource.data.status == 'booked' && request.resource.data.status in ['in_progress', 'cancelled'])
+            || (resource.data.status == 'in_progress' && request.resource.data.status == 'completed_by_pro'))
+      ) || (
+        isCustomer() && resource.data.customerUid == request.auth.uid
+        && (
+          (resource.data.status == 'booked' && request.resource.data.status == 'cancelled'
+            && changed().hasOnly(['status', 'updatedAt']))
+          ||
+          (resource.data.status == 'completed_by_pro' && request.resource.data.status == 'confirmed'
+            && changed().hasOnly(['status', 'updatedAt', 'confirmedAt'])
+            && iso(request.resource.data.confirmedAt))
+        )
+      );
+      allow delete: if false;
+    }
+
+    // ---------- reviews (id == bookingId) ----------
+    match /reviews/{id} {
+      allow read: if resource.data.status == 'visible'
+        || (signedIn() && (resource.data.customerUid == request.auth.uid || isStaff()));
+      allow create: if isCustomer()
+        && exists(/databases/$(database)/documents/bookings/$(id))
+        && request.resource.data.keys().hasOnly(['id', 'bookingId', 'customerUid', 'professionalId', 'stars', 'text', 'status', 'createdAt'])
+        && request.resource.data.keys().hasAll(['id', 'bookingId', 'customerUid', 'professionalId', 'stars', 'text', 'status', 'createdAt'])
+        && request.resource.data.id == id
+        && request.resource.data.bookingId == id
+        && request.resource.data.customerUid == request.auth.uid
+        && get(/databases/$(database)/documents/bookings/$(id)).data.customerUid == request.auth.uid
+        && get(/databases/$(database)/documents/bookings/$(id)).data.status == 'confirmed'
+        && request.resource.data.professionalId == get(/databases/$(database)/documents/bookings/$(id)).data.professionalId
+        && request.resource.data.stars is int && request.resource.data.stars >= 1 && request.resource.data.stars <= 5
+        && str(request.resource.data.text, 0, 500)
+        && request.resource.data.status == 'visible'
+        && iso(request.resource.data.createdAt);
+      allow update: if isStaff()
+        && changed().hasOnly(['status'])
+        && request.resource.data.status in ['visible', 'hidden'];
+      allow delete: if false;
+    }
+
+    // ---------- complaints ----------
+    match /complaints/{id} {
+      allow read: if signedIn() && (resource.data.reporterUid == request.auth.uid || isStaff());
+      allow create: if isActive()
+        && request.resource.data.keys().hasOnly(['id', 'reporterUid', 'targetType', 'targetId', 'reason', 'status', 'createdAt', 'updatedAt'])
+        && request.resource.data.keys().hasAll(['id', 'reporterUid', 'targetType', 'targetId', 'reason', 'status', 'createdAt', 'updatedAt'])
+        && request.resource.data.id == id
+        && request.resource.data.reporterUid == request.auth.uid
+        && request.resource.data.targetType in ['professional', 'review', 'booking']
+        && str(request.resource.data.targetId, 1, 128)
+        && str(request.resource.data.reason, 5, 1000)
+        && request.resource.data.status == 'open'
+        && iso(request.resource.data.createdAt)
+        && iso(request.resource.data.updatedAt);
+      allow update: if isStaff()
+        && changed().hasOnly(['status', 'updatedAt'])
+        && request.resource.data.status in ['resolved', 'dismissed'];
+      allow delete: if false;
+    }
+
+    // ---------- moderation audit log (append-only) ----------
+    match /moderation_actions/{id} {
+      allow read: if isStaff();
+      allow create: if isStaff()
+        && request.resource.data.keys().hasOnly(['id', 'actorUid', 'actionType', 'targetCollection', 'targetId', 'reason', 'createdAt'])
+        && request.resource.data.keys().hasAll(['id', 'actorUid', 'actionType', 'targetCollection', 'targetId', 'reason', 'createdAt'])
+        && request.resource.data.id == id
+        && request.resource.data.actorUid == request.auth.uid
+        && str(request.resource.data.actionType, 1, 64)
+        && request.resource.data.targetCollection in ['professionals', 'verification_records', 'reviews', 'complaints', 'users', 'service_categories']
+        && str(request.resource.data.targetId, 1, 128)
+        && str(request.resource.data.reason, 1, 500)
+        && iso(request.resource.data.createdAt);
+      allow update, delete: if false;
+    }
+  }
+}

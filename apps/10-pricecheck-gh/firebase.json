@@ -1,0 +1,15 @@
+{
+  "firestore": {
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json"
+  },
+  "emulators": {
+    "auth": {
+      "port": 9103
+    },
+    "firestore": {
+      "port": 8093
+    },
+    "singleProjectMode": true
+  }
+}
