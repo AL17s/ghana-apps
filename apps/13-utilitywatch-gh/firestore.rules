@@ -1,0 +1,261 @@
+rules_version = '2';
+
+// UtilityWatch GH — Cloud Firestore Security Rules
+// Default deny. Authority derives only from users/{auth.uid}.role (server/admin
+// assigned) — never from client-supplied request.resource.data.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ───────────────────────── Helpers ─────────────────────────
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function userPath() {
+      return /databases/$(database)/documents/users/$(request.auth.uid);
+    }
+
+    function hasProfile() {
+      return isSignedIn() && exists(userPath());
+    }
+
+    function role() {
+      return get(userPath()).data.role;
+    }
+
+    function isStaff() {
+      return hasProfile() && role() in ['moderator', 'administrator'];
+    }
+
+    function isAdmin() {
+      return hasProfile() && role() == 'administrator';
+    }
+
+    function isProvider() {
+      return hasProfile() && role() == 'provider';
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isStr(v, minLen, maxLen) {
+      return v is string && v.size() >= minLen && v.size() <= maxLen;
+    }
+
+    function isUtilityType(v) {
+      return v in ['electricity', 'water', 'mobile_network'];
+    }
+
+    function isCellId(v) {
+      return v is string && v.size() <= 32 && v.matches('^-?[0-9]{1,6}:-?[0-9]{1,6}$');
+    }
+
+    // Only diff-allowed fields changed.
+    function onlyChanges(fields) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(fields);
+    }
+
+    function optStr(d, key, maxLen) {
+      return !(key in d) || isStr(d[key], 0, maxLen);
+    }
+
+    // ───────────────────────── users ─────────────────────────
+    function isValidUser(d, uid) {
+      return d.keys().hasAll(['uid', 'email', 'displayName', 'role', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'homeLocationId', 'createdAt', 'updatedAt'])
+        && d.uid == uid
+        && isStr(d.email, 0, 254)
+        && isStr(d.displayName, 1, 100)
+        && d.role in ['public_user', 'community_reporter', 'provider', 'moderator', 'administrator']
+        && optStr(d, 'homeLocationId', 128)
+        && isStr(d.createdAt, 1, 40)
+        && isStr(d.updatedAt, 1, 40);
+    }
+
+    match /users/{uid} {
+      allow get: if isOwner(uid) || isStaff();
+      allow list: if isStaff();
+
+      allow create: if isOwner(uid)
+        && isValidUser(request.resource.data, uid)
+        && request.resource.data.role in ['public_user', 'community_reporter'];
+
+      allow update: if isValidUser(request.resource.data, uid)
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.createdAt == resource.data.createdAt
+        && (
+          (isOwner(uid)
+            && request.resource.data.role == resource.data.role
+            && onlyChanges(['displayName', 'homeLocationId', 'updatedAt']))
+          || isAdmin()
+        );
+
+      allow delete: if false;
+    }
+
+    // ───────────────────────── locations ─────────────────────────
+    function isValidLocation(d, id) {
+      return d.keys().hasAll(['id', 'name', 'district', 'region', 'lat', 'lng', 'cellId'])
+        && d.keys().hasOnly(['id', 'name', 'district', 'region', 'lat', 'lng', 'cellId'])
+        && d.id == id
+        && isStr(d.name, 1, 120)
+        && isStr(d.district, 0, 120)
+        && isStr(d.region, 0, 120)
+        && (d.lat is int || d.lat is float) && d.lat >= -90 && d.lat <= 90
+        && (d.lng is int || d.lng is float) && d.lng >= -180 && d.lng <= 180
+        && isCellId(d.cellId);
+    }
+
+    match /locations/{locationId} {
+      allow read: if true;
+      allow create, update: if isStaff() && isValidLocation(request.resource.data, locationId);
+      allow delete: if isStaff();
+    }
+
+    // ───────────────────────── providers ─────────────────────────
+    function isValidProvider(d, id) {
+      return d.keys().hasAll(['id', 'name', 'utilityType', 'regions', 'active'])
+        && d.keys().hasOnly(['id', 'name', 'utilityType', 'regions', 'active'])
+        && d.id == id
+        && isStr(d.name, 1, 120)
+        && isUtilityType(d.utilityType)
+        && d.regions is list && d.regions.size() <= 20
+        && d.active is bool;
+    }
+
+    match /providers/{providerId} {
+      allow read: if true;
+      allow create, update: if isAdmin() && isValidProvider(request.resource.data, providerId);
+      allow delete: if isAdmin();
+    }
+
+    // ───────────────────────── utility_reports ─────────────────────────
+    // ID = `${uid}_${utilityType}_${cellId}_${bucket}` (+ '_r' for restored).
+    // auth.uid is constrained to a regex-safe charset before being spliced into a pattern.
+    function isValidReport(d, reportId) {
+      return d.keys().hasAll(['id', 'reporterUid', 'utilityType', 'kind', 'locationId', 'areaName', 'cellId', 'note', 'reportedAt', 'status'])
+        && d.keys().hasOnly(['id', 'reporterUid', 'utilityType', 'kind', 'locationId', 'areaName', 'cellId', 'note', 'reportedAt', 'status'])
+        && d.id == reportId
+        && d.reporterUid == request.auth.uid
+        && isUtilityType(d.utilityType)
+        && d.kind in ['outage', 'restored']
+        && isStr(d.locationId, 1, 128)
+        && isStr(d.areaName, 1, 120)
+        && isCellId(d.cellId)
+        && isStr(d.note, 0, 280)
+        && isStr(d.reportedAt, 1, 40)
+        && d.status == 'active'
+        && request.auth.uid.matches('^[A-Za-z0-9-]{1,128}$')
+        && reportId.matches('^' + request.auth.uid + '_' + d.utilityType + '_' + d.cellId + '_[0-9]{1,12}'
+             + (d.kind == 'restored' ? '_r' : '') + '$');
+    }
+
+    match /utility_reports/{reportId} {
+      // Public: active reports (list queries must filter status == 'active').
+      // Reporter: may probe a not-yet-existing doc under their own id prefix (duplicate check).
+      allow get: if (resource == null
+                      && isSignedIn()
+                      && request.auth.uid.matches('^[A-Za-z0-9-]{1,128}$')
+                      && reportId.matches('^' + request.auth.uid + '_.*'))
+                 || (resource != null && resource.data.status == 'active')
+                 || isStaff();
+      allow list: if resource.data.status == 'active' || isStaff();
+
+      allow create: if isSignedIn() && isValidReport(request.resource.data, reportId);
+
+      allow update: if isStaff()
+        && onlyChanges(['status'])
+        && request.resource.data.status in ['active', 'hidden'];
+
+      allow delete: if false;
+    }
+
+    // ───────────────────────── official_updates ─────────────────────────
+    function isValidOfficialUpdate(d, id) {
+      return d.keys().hasAll(['id', 'providerId', 'providerName', 'utilityType', 'kind', 'areaName', 'cellIds', 'message', 'submittedByUid', 'verificationStatus', 'publishedAt', 'updatedAt'])
+        && d.keys().hasOnly(['id', 'providerId', 'providerName', 'utilityType', 'kind', 'areaName', 'cellIds', 'message', 'startsAt', 'expectedRestoreAt', 'submittedByUid', 'verificationStatus', 'verifiedByUid', 'publishedAt', 'updatedAt'])
+        && d.id == id
+        && isStr(d.providerId, 1, 128)
+        && isStr(d.providerName, 1, 160)
+        && isUtilityType(d.utilityType)
+        && d.kind in ['planned_outage', 'fault_acknowledged', 'restored']
+        && isStr(d.areaName, 1, 120)
+        && d.cellIds is list && d.cellIds.size() >= 1 && d.cellIds.size() <= 20
+        && isStr(d.message, 10, 500)
+        && optStr(d, 'startsAt', 40)
+        && optStr(d, 'expectedRestoreAt', 40)
+        && d.submittedByUid is string
+        && d.verificationStatus in ['pending', 'verified', 'rejected']
+        && optStr(d, 'verifiedByUid', 128)
+        && isStr(d.publishedAt, 1, 40)
+        && isStr(d.updatedAt, 1, 40);
+    }
+
+    match /official_updates/{updateId} {
+      allow read: if resource.data.verificationStatus == 'verified'
+        || isStaff()
+        || (isSignedIn() && resource.data.submittedByUid == request.auth.uid);
+
+      allow create: if isSignedIn()
+        && (isProvider() || isStaff())
+        && isValidOfficialUpdate(request.resource.data, updateId)
+        && request.resource.data.submittedByUid == request.auth.uid
+        && request.resource.data.verificationStatus == 'pending'
+        && !('verifiedByUid' in request.resource.data);
+
+      allow update: if isStaff()
+        && isValidOfficialUpdate(request.resource.data, updateId)
+        && onlyChanges(['verificationStatus', 'verifiedByUid', 'updatedAt'])
+        && request.resource.data.verificationStatus in ['verified', 'rejected', 'pending']
+        && request.resource.data.verifiedByUid == request.auth.uid;
+
+      allow delete: if false;
+    }
+
+    // ───────────────────────── outage_clusters (reviews) ─────────────────────────
+    function isValidClusterReview(d, clusterKey) {
+      return d.keys().hasAll(['clusterKey', 'utilityType', 'cellId', 'reviewStatus', 'note', 'reviewedByUid', 'reviewedAt'])
+        && d.keys().hasOnly(['clusterKey', 'utilityType', 'cellId', 'reviewStatus', 'note', 'reviewedByUid', 'reviewedAt'])
+        && d.clusterKey == clusterKey
+        && isUtilityType(d.utilityType)
+        && isCellId(d.cellId)
+        && clusterKey == d.utilityType + '__' + d.cellId
+        && d.reviewStatus in ['reviewed', 'false_alarm']
+        && isStr(d.note, 0, 500)
+        && d.reviewedByUid == request.auth.uid
+        && isStr(d.reviewedAt, 1, 40);
+    }
+
+    match /outage_clusters/{clusterKey} {
+      allow read: if isStaff();
+      allow create, update: if isStaff() && isValidClusterReview(request.resource.data, clusterKey);
+      allow delete: if false;
+    }
+
+    // ───────────────────────── moderation_actions (append-only) ─────────────────────────
+    function isValidModerationAction(d, id) {
+      return d.keys().hasAll(['id', 'actorUid', 'actionType', 'targetCollection', 'targetId', 'reason', 'createdAt'])
+        && d.keys().hasOnly(['id', 'actorUid', 'actionType', 'targetCollection', 'targetId', 'reason', 'createdAt'])
+        && d.id == id
+        && d.actorUid == request.auth.uid
+        && isStr(d.actionType, 1, 64)
+        && d.targetCollection in ['utility_reports', 'official_updates', 'outage_clusters', 'providers', 'locations', 'users']
+        && isStr(d.targetId, 1, 200)
+        && isStr(d.reason, 0, 1000)
+        && isStr(d.createdAt, 1, 40);
+    }
+
+    match /moderation_actions/{actionId} {
+      allow read: if isStaff();
+      allow create: if isStaff() && isValidModerationAction(request.resource.data, actionId);
+      allow update, delete: if false;
+    }
+
+    // ───────────────────────── Default deny ─────────────────────────
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
