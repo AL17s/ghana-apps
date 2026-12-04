@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  BrowserRouter,
+  BrowserRouter, HashRouter,
   Link,
   Route,
   Routes,
@@ -46,6 +46,8 @@ import {
   answerFromApprovedKnowledgeBase,
   isGovGuideAiEnabled,
 } from './services/groundedGuideAiService';
+
+const Router = import.meta.env.VITE_ROUTER === 'hash' ? HashRouter : BrowserRouter;
 
 function VerificationBanner() {
   return (
@@ -794,7 +796,7 @@ export function App() {
   const isStaff = workspace ? isStaffRole(workspace.currentUser.role) : false;
 
   return (
-    <BrowserRouter>
+    <Router>
       <AppShell
         appName="GovGuide GH"
         appShortMark="GG"
@@ -839,7 +841,7 @@ export function App() {
           </Routes>
         )}
       </AppShell>
-    </BrowserRouter>
+    </Router>
   );
 }
 export default App;

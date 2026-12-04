@@ -3,6 +3,7 @@ import {
   assertIntegerPesewas,
   assertPositivePesewas,
   formatGHS,
+  multiplyPesewas,
   parseGHSToPesewas,
   sumPesewas,
 } from './money';
@@ -45,5 +46,13 @@ describe('@ghana-apps/core money & Ghana utilities', () => {
     const idA = deterministicSubmissionId('tx', ['biz_1', 'cust_2', '5000', '2026-10-29']);
     const idB = deterministicSubmissionId('tx', ['biz_1', 'cust_2', '5000', '2026-10-29']);
     expect(idA).toBe(idB);
+  });
+
+  it('multiplies pesewas by a whole quantity exactly and rejects bad quantities', () => {
+    expect(multiplyPesewas(4200, 3)).toBe(12_600);
+    expect(multiplyPesewas(1999, 0)).toBe(0);
+    expect(() => multiplyPesewas(1999, 1.5)).toThrow();
+    expect(() => multiplyPesewas(1999, -1)).toThrow();
+    expect(() => multiplyPesewas(19.99, 2)).toThrow();
   });
 });

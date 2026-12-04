@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  BrowserRouter,
+  BrowserRouter, HashRouter,
   Link,
   Route,
   Routes,
@@ -54,6 +54,8 @@ import {
   suggestCategoryFromDescription,
 } from './services/issueClassifierService';
 import type { OfficialIssueStatus } from './types';
+
+const Router = import.meta.env.VITE_ROUTER === 'hash' ? HashRouter : BrowserRouter;
 
 function StatusChip({ status }: { status: OfficialIssueStatus }) {
   const map: Record<OfficialIssueStatus, { bg: string; fg: string }> = {
@@ -974,7 +976,7 @@ export function App() {
     : false;
 
   return (
-    <BrowserRouter>
+    <Router>
       <AppShell
         appName="FixMyArea Ghana"
         appShortMark="FM"
@@ -1023,7 +1025,7 @@ export function App() {
           </Routes>
         )}
       </AppShell>
-    </BrowserRouter>
+    </Router>
   );
 }
 export default App;

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  BrowserRouter,
+  BrowserRouter, HashRouter,
   Link,
   Navigate,
   Route,
@@ -40,6 +40,8 @@ import type {
   ReminderChannel,
 } from './types';
 
+const Router = import.meta.env.VITE_ROUTER === 'hash' ? HashRouter : BrowserRouter;
+
 function addDaysYYYYMMDD(baseDate: string, days: number): string {
   const ms = Date.parse(`${baseDate}T00:00:00Z`) + days * 86_400_000;
   return new Date(ms).toISOString().slice(0, 10);
@@ -61,9 +63,9 @@ const NAV_ITEMS: NavItem[] = [
 
 export function App() {
   return (
-    <BrowserRouter>
+    <Router>
       <CreditBookWorkspace />
-    </BrowserRouter>
+    </Router>
   );
 }
 

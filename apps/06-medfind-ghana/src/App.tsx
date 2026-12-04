@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  BrowserRouter,
+  BrowserRouter, HashRouter,
   Link,
   Route,
   Routes,
@@ -54,6 +54,8 @@ import {
   matchVerifiedMedicines,
 } from './services/spellingMatchService';
 import type { DisplayStockStatus, ReportedStockStatus } from './types';
+
+const Router = import.meta.env.VITE_ROUTER === 'hash' ? HashRouter : BrowserRouter;
 
 function StatusBadge({ status }: { status: DisplayStockStatus }) {
   const styles: Record<DisplayStockStatus, { bg: string; fg: string }> = {
@@ -992,7 +994,7 @@ export function App() {
     workspace?.currentUser.role === 'admin' || workspace?.currentUser.role === 'moderator';
 
   return (
-    <BrowserRouter>
+    <Router>
       <AppShell
         appName="MedFind Ghana"
         appShortMark="MF"
@@ -1040,7 +1042,7 @@ export function App() {
           </Routes>
         )}
       </AppShell>
-    </BrowserRouter>
+    </Router>
   );
 }
 export default App;

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  BrowserRouter,
+  BrowserRouter, HashRouter,
   Link,
   Route,
   Routes,
@@ -62,6 +62,8 @@ import type {
   MaintenanceUrgency,
   PaymentChannel,
 } from './types';
+
+const Router = import.meta.env.VITE_ROUTER === 'hash' ? HashRouter : BrowserRouter;
 
 function Badge({
   tone,
@@ -1963,7 +1965,7 @@ export function App() {
     workspace?.currentUser.role === 'admin' || workspace?.currentUser.role === 'moderator';
 
   return (
-    <BrowserRouter>
+    <Router>
       <AppShell
         appName="RentRight GH"
         appShortMark="RR"
@@ -2022,7 +2024,7 @@ export function App() {
           </Routes>
         )}
       </AppShell>
-    </BrowserRouter>
+    </Router>
   );
 }
 export default App;

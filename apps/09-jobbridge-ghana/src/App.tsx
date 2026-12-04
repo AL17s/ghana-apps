@@ -29,7 +29,7 @@ import {
   UserCheck
 } from 'lucide-react';
 import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
-import { BrowserRouter, useLocation, useNavigate } from 'react-router-dom';
+import { BrowserRouter, HashRouter, useLocation, useNavigate } from 'react-router-dom';
 import { NavItem } from '@ghana-apps/core';
 import { cvCoachService } from './services/cvCoachService';
 import { JobBridgeSnapshot, jobService } from './services/jobService';
@@ -42,6 +42,8 @@ import {
   JobEmploymentType,
   JobWorkMode
 } from './types';
+
+const Router = import.meta.env.VITE_ROUTER === 'hash' ? HashRouter : BrowserRouter;
 
 type RouteId =
   | 'feed'
@@ -1864,8 +1866,8 @@ function JobBridgeWorkspace() {
 
 export default function App() {
   return (
-    <BrowserRouter>
+    <Router>
       <JobBridgeWorkspace />
-    </BrowserRouter>
+    </Router>
   );
 }

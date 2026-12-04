@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  BrowserRouter,
+  BrowserRouter, HashRouter,
   Link,
   Route,
   Routes,
@@ -50,6 +50,8 @@ import type {
   QueueConfidence,
   QueueLevel,
 } from './types';
+
+const Router = import.meta.env.VITE_ROUTER === 'hash' ? HashRouter : BrowserRouter;
 
 function Pill({
   tone,
@@ -1198,7 +1200,7 @@ export function App() {
     workspace?.currentUser.role === 'admin' || workspace?.currentUser.role === 'moderator';
 
   return (
-    <BrowserRouter>
+    <Router>
       <AppShell
         appName="QueueGH"
         appShortMark="QG"
@@ -1249,7 +1251,7 @@ export function App() {
           </Routes>
         )}
       </AppShell>
-    </BrowserRouter>
+    </Router>
   );
 }
 export default App;

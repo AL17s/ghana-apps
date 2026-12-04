@@ -104,3 +104,19 @@ export function sumPesewas(amounts: readonly number[]): number {
   }
   return total;
 }
+
+/**
+ * Multiplies an integer pesewa amount by a whole-number quantity (e.g. unit price x items).
+ * Both inputs must be integers, so the result is exact and never touches float rounding.
+ */
+export function multiplyPesewas(pesewas: number, quantity: number): number {
+  assertIntegerPesewas(pesewas, 'Unit amount');
+  if (!Number.isSafeInteger(quantity) || quantity < 0) {
+    throw new Error('Quantity must be a whole number of 0 or more.');
+  }
+  const total = pesewas * quantity;
+  if (!Number.isSafeInteger(total)) {
+    throw new Error('Multiplied pesewa total exceeds safe integer limits.');
+  }
+  return total;
+}

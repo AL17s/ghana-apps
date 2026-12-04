@@ -23,7 +23,7 @@ import {
   Store
 } from 'lucide-react';
 import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
-import { BrowserRouter, Navigate, Route, Routes, useNavigate } from 'react-router-dom';
+import { BrowserRouter, HashRouter, Navigate, Route, Routes, useNavigate } from 'react-router-dom';
 import { calculateShoppingBasketEstimate, safeParseGHS } from './domain/priceStatsEngine';
 import { priceQueryAiService } from './services/priceQueryAiService';
 import { PriceCheckSnapshot, priceService } from './services/priceService';
@@ -34,6 +34,8 @@ import {
   SuspiciousPriceReport,
   VariantPriceSummary
 } from './types';
+
+const Router = import.meta.env.VITE_ROUTER === 'hash' ? HashRouter : BrowserRouter;
 
 const SHOPPING_KEY = 'pricecheck_gh_shopping_list_v1';
 
@@ -822,8 +824,8 @@ function PriceCheckWorkspace() {
 
 export default function App() {
   return (
-    <BrowserRouter>
+    <Router>
       <PriceCheckWorkspace />
-    </BrowserRouter>
+    </Router>
   );
 }

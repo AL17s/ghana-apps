@@ -8,12 +8,28 @@
     "apps/*"
   ],
   "scripts": {
+    "build:all": "npm run build --workspace=apps/01-marketmate-gh && npm run build --workspace=apps/02-trotrolive && npm run build --workspace=apps/03-sikasense && npm run build --workspace=apps/04-rentright-gh && npm run build --workspace=apps/05-queuegh && npm run build --workspace=apps/06-medfind-ghana && npm run build --workspace=apps/07-fixmyarea-ghana && npm run build --workspace=apps/08-govguide-gh && npm run build --workspace=apps/09-jobbridge-ghana && npm run build --workspace=apps/10-pricecheck-gh && npm run build --workspace=apps/11-artisangh && npm run build --workspace=apps/12-farmlink-ghana && npm run build --workspace=apps/13-utilitywatch-gh && npm run build --workspace=apps/15-creditbook-gh && npm run build --workspace=apps/16-susu-manager-ghana && npm run build --workspace=apps/20-event-contribute",
     "build:phase1": "npm run build --workspace=apps/15-creditbook-gh && npm run build --workspace=apps/01-marketmate-gh && npm run build --workspace=apps/16-susu-manager-ghana && npm run build --workspace=apps/20-event-contribute",
-    "test:unit": "vitest run",
-    "test:rules:15": "firebase emulators:exec --only firestore --project demo-creditbook-gh --config apps/15-creditbook-gh/firebase.json \"npx vitest run apps/15-creditbook-gh/tests/firestore.rules.test.ts\"",
-    "test:rules:01": "firebase emulators:exec --only firestore --project demo-marketmate-gh --config apps/01-marketmate-gh/firebase.json \"npx vitest run apps/01-marketmate-gh/tests/firestore.rules.test.ts\"",
-    "test:rules:16": "firebase emulators:exec --only firestore --project demo-susu-manager-gh --config apps/16-susu-manager-ghana/firebase.json \"npx vitest run apps/16-susu-manager-ghana/tests/firestore.rules.test.ts\"",
-    "test:rules:20": "firebase emulators:exec --only firestore --project demo-event-contribute --config apps/20-event-contribute/firebase.json \"npx vitest run apps/20-event-contribute/tests/firestore.rules.test.ts\""
+    "pages:build": "node scripts/build-pages.mjs",
+    "pages:prepare": "node scripts/enable-github-pages.mjs",
+    "test:rules:01": "firebase emulators:exec --only firestore --project demo-marketmate-gh --config apps/01-marketmate-gh/firebase.json \"npx vitest run --config vitest.rules.config.ts apps/01-marketmate-gh/tests/firestore.rules.test.ts\"",
+    "test:rules:02": "firebase emulators:exec --only firestore --project demo-trotrolive --config apps/02-trotrolive/firebase.json \"npx vitest run --config vitest.rules.config.ts apps/02-trotrolive/tests/firestore.rules.test.ts\"",
+    "test:rules:03": "firebase emulators:exec --only firestore --project demo-sikasense --config apps/03-sikasense/firebase.json \"npx vitest run --config vitest.rules.config.ts apps/03-sikasense/tests/firestore.rules.test.ts\"",
+    "test:rules:04": "firebase emulators:exec --only firestore --project demo-rentright-gh --config apps/04-rentright-gh/firebase.json \"npx vitest run --config vitest.rules.config.ts apps/04-rentright-gh/tests/firestore.rules.test.ts\"",
+    "test:rules:05": "firebase emulators:exec --only firestore --project demo-queuegh --config apps/05-queuegh/firebase.json \"npx vitest run --config vitest.rules.config.ts apps/05-queuegh/tests/firestore.rules.test.ts\"",
+    "test:rules:06": "firebase emulators:exec --only firestore --project demo-medfind-ghana --config apps/06-medfind-ghana/firebase.json \"npx vitest run --config vitest.rules.config.ts apps/06-medfind-ghana/tests/firestore.rules.test.ts\"",
+    "test:rules:07": "firebase emulators:exec --only firestore --project demo-fixmyarea-ghana --config apps/07-fixmyarea-ghana/firebase.json \"npx vitest run --config vitest.rules.config.ts apps/07-fixmyarea-ghana/tests/firestore.rules.test.ts\"",
+    "test:rules:08": "firebase emulators:exec --only firestore --project demo-govguide-gh --config apps/08-govguide-gh/firebase.json \"npx vitest run --config vitest.rules.config.ts apps/08-govguide-gh/tests/firestore.rules.test.ts\"",
+    "test:rules:09": "firebase emulators:exec --only firestore --project demo-jobbridge-ghana --config apps/09-jobbridge-ghana/firebase.json \"npx vitest run --config vitest.rules.config.ts apps/09-jobbridge-ghana/tests/firestore.rules.test.ts\"",
+    "test:rules:10": "firebase emulators:exec --only firestore --project demo-pricecheck-gh --config apps/10-pricecheck-gh/firebase.json \"npx vitest run --config vitest.rules.config.ts apps/10-pricecheck-gh/tests/firestore.rules.test.ts\"",
+    "test:rules:11": "firebase emulators:exec --only firestore --project demo-artisangh --config apps/11-artisangh/firebase.json \"npx vitest run --config vitest.rules.config.ts apps/11-artisangh/tests/firestore.rules.test.ts\"",
+    "test:rules:12": "firebase emulators:exec --only firestore --project demo-farmlink-ghana --config apps/12-farmlink-ghana/firebase.json \"npx vitest run --config vitest.rules.config.ts apps/12-farmlink-ghana/tests/firestore.rules.test.ts\"",
+    "test:rules:13": "firebase emulators:exec --only firestore --project demo-utilitywatch-gh --config apps/13-utilitywatch-gh/firebase.json \"npx vitest run --config vitest.rules.config.ts apps/13-utilitywatch-gh/tests/firestore.rules.test.ts\"",
+    "test:rules:15": "firebase emulators:exec --only firestore --project demo-creditbook-gh --config apps/15-creditbook-gh/firebase.json \"npx vitest run --config vitest.rules.config.ts apps/15-creditbook-gh/tests/firestore.rules.test.ts\"",
+    "test:rules:16": "firebase emulators:exec --only firestore --project demo-susu-manager-gh --config apps/16-susu-manager-ghana/firebase.json \"npx vitest run --config vitest.rules.config.ts apps/16-susu-manager-ghana/tests/firestore.rules.test.ts\"",
+    "test:rules:20": "firebase emulators:exec --only firestore --project demo-event-contribute --config apps/20-event-contribute/firebase.json \"npx vitest run --config vitest.rules.config.ts apps/20-event-contribute/tests/firestore.rules.test.ts\"",
+    "test:rules:all": "npm run test:rules:01 && npm run test:rules:02 && npm run test:rules:03 && npm run test:rules:04 && npm run test:rules:05 && npm run test:rules:06 && npm run test:rules:07 && npm run test:rules:08 && npm run test:rules:09 && npm run test:rules:10 && npm run test:rules:11 && npm run test:rules:12 && npm run test:rules:13 && npm run test:rules:15 && npm run test:rules:16 && npm run test:rules:20",
+    "test:unit": "vitest run"
   },
   "dependencies": {
     "firebase": "^11.4.0",
