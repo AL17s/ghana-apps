@@ -1,0 +1,809 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — SchoolLink GH (Ghana Act 843 Compliant)
+// ===============================================================
+//
+// Collection: schools/{schoolId}
+//   - id: string (1..80, == schoolId, immutable)
+//   - name: string (2..120)
+//   - district: string (2..100)
+//   - region: string (2..80)
+//   - termLabel: string (2..60)
+//   - active: bool
+//   - adminUid: string (1..128)
+//   - createdAt: ISO-8601 string (immutable)
+//   - updatedAt: ISO-8601 string
+//
+// Collection: users/{uid}
+//   - uid: string (1..128, == uid, immutable)
+//   - email: string (0..150, empty or valid email)
+//   - displayName: string (1..120)
+//   - role: 'school_admin' | 'teacher' | 'parent' | 'student' | 'platform_admin'
+//   - schoolId: string (1..80)
+//   - createdAt: ISO-8601 string (immutable)
+//   - updatedAt: ISO-8601 string
+//
+// Collection: school_members/{memberId}  (ID: {schoolId}_{uid})
+//   - id: string (1..210, == memberId == schoolId + '_' + uid, immutable)
+//   - schoolId: string (1..80, immutable)
+//   - uid: string (1..128, immutable)
+//   - role: 'school_admin' | 'teacher' | 'parent' | 'student'
+//   - displayName: string (1..120)
+//   - active: bool
+//   - createdAt: ISO-8601 string (immutable)
+//
+// Collection: teachers/{teacherId}
+//   - id: string (1..80, == teacherId, immutable)
+//   - schoolId: string (1..80, immutable)
+//   - uid: string (1..128, immutable)
+//   - fullName: string (1..120)
+//   - subjects: list (0..20 strings)
+//
+// Collection: parents/{parentId}
+//   - id: string (1..80, == parentId, immutable)
+//   - schoolId: string (1..80, immutable)
+//   - uid: string (1..128, immutable)
+//   - fullName: string (1..120)
+//   - phone: string (5..30)
+//
+// Collection: parent_student_links/{linkId}  (ID: {schoolId}_{parentUid}_{studentId})
+//   - id: string (1..300, == linkId == schoolId + '_' + parentUid + '_' + studentId, immutable)
+//   - schoolId: string (1..80, immutable)
+//   - parentUid: string (1..128, immutable)
+//   - studentId: string (1..80, immutable)
+//   - relationship: 'mother' | 'father' | 'guardian'
+//   - createdAt: ISO-8601 string (immutable)
+//
+// Collection: classes/{classId}
+//   - id: string (1..80, == classId, immutable)
+//   - schoolId: string (1..80, immutable)
+//   - name: string (1..80)
+//   - academicYear: string (4..30)
+//   - teacherUid: string (1..128)
+//   - teacherName: string (1..120)
+//
+// Collection: class_memberships/{membershipId}  (ID: {classId}_{uid})
+//   - id: string (1..210, == membershipId == classId + '_' + uid, immutable)
+//   - schoolId: string (1..80, immutable)
+//   - classId: string (1..80, immutable)
+//   - uid: string (1..128, immutable)
+//   - memberRole: 'teacher' | 'student'
+//   - studentId: optional string (1..80)
+//
+// Collection: students/{studentId}
+//   - id: string (1..80, == studentId, immutable)
+//   - schoolId: string (1..80, immutable)
+//   - classId: string (1..80)
+//   - fullName: string (1..120)
+//   - studentCode: string (1..40)
+//   - userUid: optional string (1..128)
+//   - guardianName: string (1..120)
+//   - active: bool
+//   - createdAt: ISO-8601 string (immutable)
+//
+// Collection: fees/{feeId}
+//   - id: string (1..80, == feeId, immutable)
+//   - schoolId: string (1..80, immutable)
+//   - studentId: string (1..80, immutable)
+//   - classId: string (1..80)
+//   - termLabel: string (2..60)
+//   - label: string (2..160)
+//   - expectedPesewas: int (> 0, <= 100000000)
+//   - createdAt: ISO-8601 string (immutable)
+//
+// Collection: payments/{paymentId}  (Immutable Ledger)
+//   - id: string (1..80, == paymentId, immutable)
+//   - schoolId: string (1..80, immutable)
+//   - studentId: string (1..80, immutable)
+//   - feeId: string (1..80, immutable)
+//   - amountPesewas: int (> 0, <= 100000000)
+//   - method: 'cash' | 'momo_receipt' | 'bank_slip'
+//   - receiptRef: string (3..80)
+//   - recordedByUid: string (1..128, == request.auth.uid on create)
+//   - recordedAt: ISO-8601 string
+//
+// Collection: attendance/{attendanceId}  (ID: {classId}_{studentId}_{date})
+//   - id: string (1..200, == attendanceId, immutable)
+//   - schoolId: string (1..80, immutable)
+//   - classId: string (1..80, immutable)
+//   - studentId: string (1..80, immutable)
+//   - studentName: string (1..120)
+//   - date: YYYY-MM-DD string (immutable)
+//   - status: 'present' | 'late' | 'absent' | 'excused'
+//   - markedByUid: string (1..128, == request.auth.uid)
+//   - updatedAt: ISO-8601 string
+//
+// Collection: results/{resultId}
+//   - id: string (1..160, == resultId, immutable)
+//   - schoolId: string (1..80, immutable)
+//   - studentId: string (1..80, immutable)
+//   - classId: string (1..80, immutable)
+//   - subject: string (2..80)
+//   - termLabel: string (2..60)
+//   - classScore: int (0..30)
+//   - examScore: int (0..70)
+//   - totalScore: int (== classScore + examScore)
+//   - grade: string (1..20)
+//   - remark: string (1..40)
+//   - teacherUid: string (1..128)
+//   - publishedAt: ISO-8601 string
+//
+// Collection: assignments/{assignmentId}
+//   - id: string (1..80, == assignmentId, immutable)
+//   - schoolId: string (1..80, immutable)
+//   - classId: string (1..80, immutable)
+//   - subject: string (2..80)
+//   - title: string (2..140)
+//   - instructions: string (1..2000)
+//   - dueDate: YYYY-MM-DD string
+//   - teacherUid: string (1..128, immutable)
+//   - createdAt: ISO-8601 string (immutable)
+//
+// Collection: announcements/{announcementId}
+//   - id: string (1..80, == announcementId, immutable)
+//   - schoolId: string (1..80, immutable)
+//   - classId: optional string (1..80)
+//   - title: string (2..140)
+//   - body: string (2..4000)
+//   - authorUid: string (1..128, immutable)
+//   - createdAt: ISO-8601 string (immutable)
+//
+// Collection: audit_logs/{logId}  (Immutable Audit Trail)
+//   - id: string (1..80, == logId)
+//   - schoolId: string (1..80)
+//   - actorUid: string (1..128, == request.auth.uid)
+//   - action: string (2..80)
+//   - targetCollection: string (2..60)
+//   - targetId: string (1..210)
+//   - reason: string (2..500)
+//   - createdAt: ISO-8601 string
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Core Auth & Validation Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidOptionalString(data, field, minLen, maxLen) {
+      return !(field in data) || isValidString(data[field], minLen, maxLen);
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() >= 5 &&
+        email.size() <= 150 &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidIsoTimestamp(dateStr) {
+      return dateStr is string &&
+        dateStr.size() >= 20 &&
+        dateStr.size() <= 35 &&
+        dateStr.matches("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?(Z|[+-]\\d{2}:\\d{2})$");
+    }
+
+    function isValidDateYMD(dateStr) {
+      return dateStr is string &&
+        dateStr.size() == 10 &&
+        dateStr.matches("^\\d{4}-\\d{2}-\\d{2}$");
+    }
+
+    // ===============================================================
+    // Three-Tier Child Isolation & RBAC Helpers (Act 843)
+    // ===============================================================
+
+    function hasUserDoc() {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function getUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isPlatformAdmin() {
+      return isAuthenticated() && (
+        request.auth.token.role == 'platform_admin' ||
+        (hasUserDoc() && getUserData().role == 'platform_admin')
+      );
+    }
+
+    function memberDocExists(schoolId) {
+      return schoolId is string &&
+        schoolId.size() > 0 &&
+        exists(/databases/$(database)/documents/school_members/$(schoolId + '_' + request.auth.uid));
+    }
+
+    function getMemberData(schoolId) {
+      return get(/databases/$(database)/documents/school_members/$(schoolId + '_' + request.auth.uid)).data;
+    }
+
+    // Tier 1: School isolation via active school_members/{schoolId}_{uid} or matching users/{uid}.schoolId
+    function isSchoolMember(schoolId) {
+      return isAuthenticated() && schoolId is string && schoolId.size() > 0 && (
+        (memberDocExists(schoolId) && getMemberData(schoolId).active == true) ||
+        (!memberDocExists(schoolId) && hasUserDoc() && getUserData().schoolId == schoolId)
+      );
+    }
+
+    function hasSchoolRole(schoolId, allowedRoles) {
+      return isAuthenticated() && schoolId is string && schoolId.size() > 0 && (
+        (memberDocExists(schoolId) &&
+         getMemberData(schoolId).active == true &&
+         getMemberData(schoolId).role in allowedRoles) ||
+        (!memberDocExists(schoolId) &&
+         hasUserDoc() &&
+         getUserData().schoolId == schoolId &&
+         getUserData().role in allowedRoles)
+      );
+    }
+
+    function isSchoolAdmin(schoolId) {
+      return (isAuthenticated() &&
+              request.auth.token.role == 'school_admin' &&
+              request.auth.token.schoolId == schoolId) ||
+             hasSchoolRole(schoolId, ['school_admin']);
+    }
+
+    function isSchoolTeacher(schoolId) {
+      return hasSchoolRole(schoolId, ['teacher']);
+    }
+
+    function isSchoolParent(schoolId) {
+      return hasSchoolRole(schoolId, ['parent']);
+    }
+
+    function isSchoolStudent(schoolId) {
+      return hasSchoolRole(schoolId, ['student']);
+    }
+
+    // Tier 2: Class isolation for teachers (class_memberships/{classId}_{uid} OR classes/{classId}.teacherUid)
+    function isAssignedTeacher(schoolId, classId) {
+      return isSchoolTeacher(schoolId) &&
+        classId is string &&
+        classId.size() > 0 && (
+          (exists(/databases/$(database)/documents/class_memberships/$(classId + '_' + request.auth.uid)) &&
+           get(/databases/$(database)/documents/class_memberships/$(classId + '_' + request.auth.uid)).data.schoolId == schoolId &&
+           get(/databases/$(database)/documents/class_memberships/$(classId + '_' + request.auth.uid)).data.memberRole == 'teacher') ||
+          (exists(/databases/$(database)/documents/classes/$(classId)) &&
+           get(/databases/$(database)/documents/classes/$(classId)).data.schoolId == schoolId &&
+           get(/databases/$(database)/documents/classes/$(classId)).data.teacherUid == request.auth.uid)
+        );
+    }
+
+    // Tier 3: Parent-to-student link & Student self-link
+    function isLinkedParent(schoolId, studentId) {
+      return isSchoolParent(schoolId) &&
+        studentId is string &&
+        studentId.size() > 0 &&
+        exists(/databases/$(database)/documents/parent_student_links/$(schoolId + '_' + request.auth.uid + '_' + studentId));
+    }
+
+    function isOwningStudent(schoolId, studentId) {
+      return isSchoolStudent(schoolId) &&
+        studentId is string &&
+        studentId.size() > 0 &&
+        exists(/databases/$(database)/documents/students/$(studentId)) &&
+        get(/databases/$(database)/documents/students/$(studentId)).data.schoolId == schoolId &&
+        'userUid' in get(/databases/$(database)/documents/students/$(studentId)).data &&
+        get(/databases/$(database)/documents/students/$(studentId)).data.userUid == request.auth.uid;
+    }
+
+    // ===============================================================
+    // Domain Validators (Called in BOTH create and update)
+    // ===============================================================
+
+    function isValidSchool(data, schoolId) {
+      return hasRequiredFields(data, ['id', 'name', 'district', 'region', 'termLabel', 'active', 'adminUid', 'createdAt', 'updatedAt']) &&
+        hasOnlyAllowedFields(data, ['id', 'name', 'district', 'region', 'termLabel', 'active', 'adminUid', 'createdAt', 'updatedAt']) &&
+        data.id == schoolId &&
+        isValidString(data.id, 1, 80) &&
+        isValidString(data.name, 2, 120) &&
+        isValidString(data.district, 2, 100) &&
+        isValidString(data.region, 2, 80) &&
+        isValidString(data.termLabel, 2, 60) &&
+        data.active is bool &&
+        isValidString(data.adminUid, 1, 128) &&
+        isValidIsoTimestamp(data.createdAt) &&
+        isValidIsoTimestamp(data.updatedAt);
+    }
+
+    function isValidUser(data, uid) {
+      return hasRequiredFields(data, ['uid', 'email', 'displayName', 'role', 'schoolId', 'createdAt', 'updatedAt']) &&
+        hasOnlyAllowedFields(data, ['uid', 'email', 'displayName', 'role', 'schoolId', 'createdAt', 'updatedAt']) &&
+        data.uid == uid &&
+        isValidString(data.uid, 1, 128) &&
+        data.email is string &&
+        data.email.size() <= 150 &&
+        (data.email == '' || isValidEmail(data.email)) &&
+        isValidString(data.displayName, 1, 120) &&
+        data.role in ['school_admin', 'teacher', 'parent', 'student', 'platform_admin'] &&
+        isValidString(data.schoolId, 1, 80) &&
+        isValidIsoTimestamp(data.createdAt) &&
+        isValidIsoTimestamp(data.updatedAt);
+    }
+
+    function isValidSchoolMember(data, memberId) {
+      return hasRequiredFields(data, ['id', 'schoolId', 'uid', 'role', 'displayName', 'active', 'createdAt']) &&
+        hasOnlyAllowedFields(data, ['id', 'schoolId', 'uid', 'role', 'displayName', 'active', 'createdAt']) &&
+        data.id == memberId &&
+        isValidString(data.schoolId, 1, 80) &&
+        isValidString(data.uid, 1, 128) &&
+        memberId == data.schoolId + '_' + data.uid &&
+        data.role in ['school_admin', 'teacher', 'parent', 'student'] &&
+        isValidString(data.displayName, 1, 120) &&
+        data.active is bool &&
+        isValidIsoTimestamp(data.createdAt);
+    }
+
+    function isValidTeacher(data, teacherId) {
+      return hasRequiredFields(data, ['id', 'schoolId', 'uid', 'fullName', 'subjects']) &&
+        hasOnlyAllowedFields(data, ['id', 'schoolId', 'uid', 'fullName', 'subjects']) &&
+        data.id == teacherId &&
+        isValidString(data.id, 1, 80) &&
+        isValidString(data.schoolId, 1, 80) &&
+        isValidString(data.uid, 1, 128) &&
+        isValidString(data.fullName, 1, 120) &&
+        data.subjects is list &&
+        data.subjects.size() <= 20 &&
+        (data.subjects.size() == 0 || isValidString(data.subjects[0], 1, 80));
+    }
+
+    function isValidParent(data, parentId) {
+      return hasRequiredFields(data, ['id', 'schoolId', 'uid', 'fullName', 'phone']) &&
+        hasOnlyAllowedFields(data, ['id', 'schoolId', 'uid', 'fullName', 'phone']) &&
+        data.id == parentId &&
+        isValidString(data.id, 1, 80) &&
+        isValidString(data.schoolId, 1, 80) &&
+        isValidString(data.uid, 1, 128) &&
+        isValidString(data.fullName, 1, 120) &&
+        isValidString(data.phone, 5, 30);
+    }
+
+    function isValidParentStudentLink(data, linkId) {
+      return hasRequiredFields(data, ['id', 'schoolId', 'parentUid', 'studentId', 'relationship', 'createdAt']) &&
+        hasOnlyAllowedFields(data, ['id', 'schoolId', 'parentUid', 'studentId', 'relationship', 'createdAt']) &&
+        data.id == linkId &&
+        isValidString(data.schoolId, 1, 80) &&
+        isValidString(data.parentUid, 1, 128) &&
+        isValidString(data.studentId, 1, 80) &&
+        linkId == data.schoolId + '_' + data.parentUid + '_' + data.studentId &&
+        data.relationship in ['mother', 'father', 'guardian'] &&
+        isValidIsoTimestamp(data.createdAt);
+    }
+
+    function isValidClass(data, classId) {
+      return hasRequiredFields(data, ['id', 'schoolId', 'name', 'academicYear', 'teacherUid', 'teacherName']) &&
+        hasOnlyAllowedFields(data, ['id', 'schoolId', 'name', 'academicYear', 'teacherUid', 'teacherName']) &&
+        data.id == classId &&
+        isValidString(data.id, 1, 80) &&
+        isValidString(data.schoolId, 1, 80) &&
+        isValidString(data.name, 1, 80) &&
+        isValidString(data.academicYear, 4, 30) &&
+        isValidString(data.teacherUid, 1, 128) &&
+        isValidString(data.teacherName, 1, 120);
+    }
+
+    function isValidClassMembership(data, membershipId) {
+      return hasRequiredFields(data, ['id', 'schoolId', 'classId', 'uid', 'memberRole']) &&
+        hasOnlyAllowedFields(data, ['id', 'schoolId', 'classId', 'uid', 'memberRole', 'studentId']) &&
+        data.id == membershipId &&
+        isValidString(data.schoolId, 1, 80) &&
+        isValidString(data.classId, 1, 80) &&
+        isValidString(data.uid, 1, 128) &&
+        membershipId == data.classId + '_' + data.uid &&
+        data.memberRole in ['teacher', 'student'] &&
+        isValidOptionalString(data, 'studentId', 1, 80);
+    }
+
+    function isValidStudent(data, studentId) {
+      return hasRequiredFields(data, ['id', 'schoolId', 'classId', 'fullName', 'studentCode', 'guardianName', 'active', 'createdAt']) &&
+        hasOnlyAllowedFields(data, ['id', 'schoolId', 'classId', 'fullName', 'studentCode', 'userUid', 'guardianName', 'active', 'createdAt']) &&
+        data.id == studentId &&
+        isValidString(data.id, 1, 80) &&
+        isValidString(data.schoolId, 1, 80) &&
+        isValidString(data.classId, 1, 80) &&
+        isValidString(data.fullName, 1, 120) &&
+        isValidString(data.studentCode, 1, 40) &&
+        isValidOptionalString(data, 'userUid', 1, 128) &&
+        isValidString(data.guardianName, 1, 120) &&
+        data.active is bool &&
+        isValidIsoTimestamp(data.createdAt);
+    }
+
+    function isValidFee(data, feeId) {
+      return hasRequiredFields(data, ['id', 'schoolId', 'studentId', 'classId', 'termLabel', 'label', 'expectedPesewas', 'createdAt']) &&
+        hasOnlyAllowedFields(data, ['id', 'schoolId', 'studentId', 'classId', 'termLabel', 'label', 'expectedPesewas', 'createdAt']) &&
+        data.id == feeId &&
+        isValidString(data.id, 1, 80) &&
+        isValidString(data.schoolId, 1, 80) &&
+        isValidString(data.studentId, 1, 80) &&
+        isValidString(data.classId, 1, 80) &&
+        isValidString(data.termLabel, 2, 60) &&
+        isValidString(data.label, 2, 160) &&
+        data.expectedPesewas is int &&
+        data.expectedPesewas > 0 &&
+        data.expectedPesewas <= 100000000 &&
+        isValidIsoTimestamp(data.createdAt);
+    }
+
+    function isValidPayment(data, paymentId) {
+      return hasRequiredFields(data, ['id', 'schoolId', 'studentId', 'feeId', 'amountPesewas', 'method', 'receiptRef', 'recordedByUid', 'recordedAt']) &&
+        hasOnlyAllowedFields(data, ['id', 'schoolId', 'studentId', 'feeId', 'amountPesewas', 'method', 'receiptRef', 'recordedByUid', 'recordedAt']) &&
+        data.id == paymentId &&
+        isValidString(data.id, 1, 80) &&
+        isValidString(data.schoolId, 1, 80) &&
+        isValidString(data.studentId, 1, 80) &&
+        isValidString(data.feeId, 1, 80) &&
+        data.amountPesewas is int &&
+        data.amountPesewas > 0 &&
+        data.amountPesewas <= 100000000 &&
+        data.method in ['cash', 'momo_receipt', 'bank_slip'] &&
+        isValidString(data.receiptRef, 3, 80) &&
+        isValidString(data.recordedByUid, 1, 128) &&
+        isValidIsoTimestamp(data.recordedAt);
+    }
+
+    function isValidAttendance(data, attendanceId) {
+      return hasRequiredFields(data, ['id', 'schoolId', 'classId', 'studentId', 'studentName', 'date', 'status', 'markedByUid', 'updatedAt']) &&
+        hasOnlyAllowedFields(data, ['id', 'schoolId', 'classId', 'studentId', 'studentName', 'date', 'status', 'markedByUid', 'updatedAt']) &&
+        data.id == attendanceId &&
+        isValidString(data.id, 1, 200) &&
+        isValidString(data.schoolId, 1, 80) &&
+        isValidString(data.classId, 1, 80) &&
+        isValidString(data.studentId, 1, 80) &&
+        isValidString(data.studentName, 1, 120) &&
+        isValidDateYMD(data.date) &&
+        data.status in ['present', 'late', 'absent', 'excused'] &&
+        isValidString(data.markedByUid, 1, 128) &&
+        isValidIsoTimestamp(data.updatedAt);
+    }
+
+    function isValidResult(data, resultId) {
+      return hasRequiredFields(data, ['id', 'schoolId', 'studentId', 'classId', 'subject', 'termLabel', 'classScore', 'examScore', 'totalScore', 'grade', 'remark', 'teacherUid', 'publishedAt']) &&
+        hasOnlyAllowedFields(data, ['id', 'schoolId', 'studentId', 'classId', 'subject', 'termLabel', 'classScore', 'examScore', 'totalScore', 'grade', 'remark', 'teacherUid', 'publishedAt']) &&
+        data.id == resultId &&
+        isValidString(data.id, 1, 160) &&
+        isValidString(data.schoolId, 1, 80) &&
+        isValidString(data.studentId, 1, 80) &&
+        isValidString(data.classId, 1, 80) &&
+        isValidString(data.subject, 2, 80) &&
+        isValidString(data.termLabel, 2, 60) &&
+        data.classScore is int &&
+        data.classScore >= 0 &&
+        data.classScore <= 30 &&
+        data.examScore is int &&
+        data.examScore >= 0 &&
+        data.examScore <= 70 &&
+        data.totalScore is int &&
+        data.totalScore == data.classScore + data.examScore &&
+        isValidString(data.grade, 1, 20) &&
+        isValidString(data.remark, 1, 40) &&
+        isValidString(data.teacherUid, 1, 128) &&
+        isValidIsoTimestamp(data.publishedAt);
+    }
+
+    function isValidAssignment(data, assignmentId) {
+      return hasRequiredFields(data, ['id', 'schoolId', 'classId', 'subject', 'title', 'instructions', 'dueDate', 'teacherUid', 'createdAt']) &&
+        hasOnlyAllowedFields(data, ['id', 'schoolId', 'classId', 'subject', 'title', 'instructions', 'dueDate', 'teacherUid', 'createdAt']) &&
+        data.id == assignmentId &&
+        isValidString(data.id, 1, 80) &&
+        isValidString(data.schoolId, 1, 80) &&
+        isValidString(data.classId, 1, 80) &&
+        isValidString(data.subject, 2, 80) &&
+        isValidString(data.title, 2, 140) &&
+        isValidString(data.instructions, 1, 2000) &&
+        isValidDateYMD(data.dueDate) &&
+        isValidString(data.teacherUid, 1, 128) &&
+        isValidIsoTimestamp(data.createdAt);
+    }
+
+    function isValidAnnouncement(data, announcementId) {
+      return hasRequiredFields(data, ['id', 'schoolId', 'title', 'body', 'authorUid', 'createdAt']) &&
+        hasOnlyAllowedFields(data, ['id', 'schoolId', 'classId', 'title', 'body', 'authorUid', 'createdAt']) &&
+        data.id == announcementId &&
+        isValidString(data.id, 1, 80) &&
+        isValidString(data.schoolId, 1, 80) &&
+        isValidOptionalString(data, 'classId', 1, 80) &&
+        isValidString(data.title, 2, 140) &&
+        isValidString(data.body, 2, 4000) &&
+        isValidString(data.authorUid, 1, 128) &&
+        isValidIsoTimestamp(data.createdAt);
+    }
+
+    function isValidAuditLog(data, logId) {
+      return hasRequiredFields(data, ['id', 'schoolId', 'actorUid', 'action', 'targetCollection', 'targetId', 'reason', 'createdAt']) &&
+        hasOnlyAllowedFields(data, ['id', 'schoolId', 'actorUid', 'action', 'targetCollection', 'targetId', 'reason', 'createdAt']) &&
+        data.id == logId &&
+        isValidString(data.id, 1, 80) &&
+        isValidString(data.schoolId, 1, 80) &&
+        isValidString(data.actorUid, 1, 128) &&
+        isValidString(data.action, 2, 80) &&
+        isValidString(data.targetCollection, 2, 60) &&
+        isValidString(data.targetId, 1, 210) &&
+        isValidString(data.reason, 2, 500) &&
+        isValidIsoTimestamp(data.createdAt);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. Schools
+    match /schools/{schoolId} {
+      allow read: if isSchoolMember(schoolId) || isPlatformAdmin();
+      allow create: if (isPlatformAdmin() || isSchoolAdmin(schoolId)) &&
+        isValidSchool(request.resource.data, schoolId);
+      allow update: if (isPlatformAdmin() || isSchoolAdmin(schoolId)) &&
+        isValidSchool(request.resource.data, schoolId) &&
+        areImmutableFieldsUnchanged(['id', 'createdAt']) &&
+        (isPlatformAdmin() || areImmutableFieldsUnchanged(['adminUid']));
+      allow delete: if isPlatformAdmin();
+    }
+
+    // 2. User Profiles (Strict Self-Sign-Up Lockdown — No Privilege Escalation)
+    match /users/{uid} {
+      allow read: if isOwner(uid) ||
+        isPlatformAdmin() ||
+        (isAuthenticated() && isSchoolAdmin(resource.data.schoolId));
+
+      allow create: if isAuthenticated() &&
+        isValidUser(request.resource.data, uid) && (
+          (isOwner(uid) && request.resource.data.role in ['parent', 'student']) ||
+          (isSchoolAdmin(request.resource.data.schoolId) && request.resource.data.role != 'platform_admin') ||
+          isPlatformAdmin()
+        );
+
+      allow update: if isAuthenticated() &&
+        isValidUser(request.resource.data, uid) &&
+        areImmutableFieldsUnchanged(['uid', 'createdAt']) && (
+          (isOwner(uid) && areImmutableFieldsUnchanged(['role', 'schoolId'])) ||
+          (isSchoolAdmin(resource.data.schoolId) &&
+           areImmutableFieldsUnchanged(['schoolId']) &&
+           resource.data.role != 'platform_admin' &&
+           request.resource.data.role != 'platform_admin') ||
+          isPlatformAdmin()
+        );
+
+      allow delete: if isPlatformAdmin();
+    }
+
+    // 3. School Memberships
+    match /school_members/{memberId} {
+      allow read: if isSchoolMember(resource.data.schoolId) ||
+        isOwner(resource.data.uid) ||
+        isPlatformAdmin();
+      allow create: if (isSchoolAdmin(request.resource.data.schoolId) || isPlatformAdmin()) &&
+        isValidSchoolMember(request.resource.data, memberId);
+      allow update: if (isSchoolAdmin(resource.data.schoolId) || isPlatformAdmin()) &&
+        isValidSchoolMember(request.resource.data, memberId) &&
+        areImmutableFieldsUnchanged(['id', 'schoolId', 'uid', 'createdAt']);
+      allow delete: if isSchoolAdmin(resource.data.schoolId) || isPlatformAdmin();
+    }
+
+    // 4. Teachers
+    match /teachers/{teacherId} {
+      allow read: if isSchoolMember(resource.data.schoolId) || isPlatformAdmin();
+      allow create: if (isSchoolAdmin(request.resource.data.schoolId) || isPlatformAdmin()) &&
+        isValidTeacher(request.resource.data, teacherId);
+      allow update: if (isSchoolAdmin(resource.data.schoolId) || isPlatformAdmin()) &&
+        isValidTeacher(request.resource.data, teacherId) &&
+        areImmutableFieldsUnchanged(['id', 'schoolId', 'uid']);
+      allow delete: if isSchoolAdmin(resource.data.schoolId) || isPlatformAdmin();
+    }
+
+    // 5. Parents
+    match /parents/{parentId} {
+      allow read: if isSchoolMember(resource.data.schoolId) || isPlatformAdmin();
+      allow create: if (isSchoolAdmin(request.resource.data.schoolId) || isPlatformAdmin()) &&
+        isValidParent(request.resource.data, parentId);
+      allow update: if (isSchoolAdmin(resource.data.schoolId) || isPlatformAdmin()) &&
+        isValidParent(request.resource.data, parentId) &&
+        areImmutableFieldsUnchanged(['id', 'schoolId', 'uid']);
+      allow delete: if isSchoolAdmin(resource.data.schoolId) || isPlatformAdmin();
+    }
+
+    // 6. Parent-to-Student Links
+    match /parent_student_links/{linkId} {
+      allow read: if isSchoolMember(resource.data.schoolId) ||
+        isOwner(resource.data.parentUid) ||
+        isPlatformAdmin();
+      allow create: if (isSchoolAdmin(request.resource.data.schoolId) || isPlatformAdmin()) &&
+        isValidParentStudentLink(request.resource.data, linkId);
+      allow update: if (isSchoolAdmin(resource.data.schoolId) || isPlatformAdmin()) &&
+        isValidParentStudentLink(request.resource.data, linkId) &&
+        areImmutableFieldsUnchanged(['id', 'schoolId', 'parentUid', 'studentId', 'createdAt']);
+      allow delete: if isSchoolAdmin(resource.data.schoolId) || isPlatformAdmin();
+    }
+
+    // 7. Classes
+    match /classes/{classId} {
+      allow read: if isSchoolMember(resource.data.schoolId) || isPlatformAdmin();
+      allow create: if (isSchoolAdmin(request.resource.data.schoolId) || isPlatformAdmin()) &&
+        isValidClass(request.resource.data, classId);
+      allow update: if (isSchoolAdmin(resource.data.schoolId) || isPlatformAdmin()) &&
+        isValidClass(request.resource.data, classId) &&
+        areImmutableFieldsUnchanged(['id', 'schoolId']);
+      allow delete: if isSchoolAdmin(resource.data.schoolId) || isPlatformAdmin();
+    }
+
+    // 8. Class Memberships
+    match /class_memberships/{membershipId} {
+      allow read: if isSchoolMember(resource.data.schoolId) || isPlatformAdmin();
+      allow create: if (isSchoolAdmin(request.resource.data.schoolId) || isPlatformAdmin()) &&
+        isValidClassMembership(request.resource.data, membershipId);
+      allow update: if (isSchoolAdmin(resource.data.schoolId) || isPlatformAdmin()) &&
+        isValidClassMembership(request.resource.data, membershipId) &&
+        areImmutableFieldsUnchanged(['id', 'schoolId', 'classId', 'uid']);
+      allow delete: if isSchoolAdmin(resource.data.schoolId) || isPlatformAdmin();
+    }
+
+    // 9. Students (Strict Child-Data Isolation — Act 843)
+    match /students/{studentId} {
+      allow read: if isSchoolAdmin(resource.data.schoolId) ||
+        isAssignedTeacher(resource.data.schoolId, resource.data.classId) ||
+        isLinkedParent(resource.data.schoolId, studentId) ||
+        (isSchoolStudent(resource.data.schoolId) &&
+         'userUid' in resource.data &&
+         resource.data.userUid == request.auth.uid);
+
+      allow create: if isSchoolAdmin(request.resource.data.schoolId) &&
+        isValidStudent(request.resource.data, studentId);
+      allow update: if isSchoolAdmin(resource.data.schoolId) &&
+        isValidStudent(request.resource.data, studentId) &&
+        areImmutableFieldsUnchanged(['id', 'schoolId', 'createdAt']);
+      allow delete: if isSchoolAdmin(resource.data.schoolId);
+    }
+
+    // 10. Fee Schedules (Record-Keeping Only)
+    match /fees/{feeId} {
+      allow read: if isSchoolAdmin(resource.data.schoolId) ||
+        isLinkedParent(resource.data.schoolId, resource.data.studentId) ||
+        isOwningStudent(resource.data.schoolId, resource.data.studentId);
+
+      allow create: if isSchoolAdmin(request.resource.data.schoolId) &&
+        isValidFee(request.resource.data, feeId);
+      allow update: if isSchoolAdmin(resource.data.schoolId) &&
+        isValidFee(request.resource.data, feeId) &&
+        areImmutableFieldsUnchanged(['id', 'schoolId', 'studentId', 'createdAt']);
+      allow delete: if false;
+    }
+
+    // 11. Fee Payment Receipts (Immutable Record-Keeping Ledger — No Payment Forgery)
+    match /payments/{paymentId} {
+      allow read: if isSchoolAdmin(resource.data.schoolId) ||
+        isLinkedParent(resource.data.schoolId, resource.data.studentId) ||
+        isOwningStudent(resource.data.schoolId, resource.data.studentId);
+
+      allow create: if isSchoolAdmin(request.resource.data.schoolId) &&
+        isValidPayment(request.resource.data, paymentId) &&
+        request.resource.data.recordedByUid == request.auth.uid;
+
+      allow update, delete: if false;
+    }
+
+    // 12. Attendance (Class-Isolated Writes, Child-Isolated Reads)
+    match /attendance/{attendanceId} {
+      allow read: if isSchoolAdmin(resource.data.schoolId) ||
+        isAssignedTeacher(resource.data.schoolId, resource.data.classId) ||
+        isLinkedParent(resource.data.schoolId, resource.data.studentId) ||
+        isOwningStudent(resource.data.schoolId, resource.data.studentId);
+
+      allow create: if (isSchoolAdmin(request.resource.data.schoolId) ||
+          isAssignedTeacher(request.resource.data.schoolId, request.resource.data.classId)) &&
+        isValidAttendance(request.resource.data, attendanceId) &&
+        request.resource.data.markedByUid == request.auth.uid;
+
+      allow update: if (isSchoolAdmin(resource.data.schoolId) ||
+          isAssignedTeacher(resource.data.schoolId, resource.data.classId)) &&
+        isValidAttendance(request.resource.data, attendanceId) &&
+        areImmutableFieldsUnchanged(['id', 'schoolId', 'classId', 'studentId', 'date']) &&
+        request.resource.data.markedByUid == request.auth.uid;
+
+      allow delete: if isSchoolAdmin(resource.data.schoolId);
+    }
+
+    // 13. Term Results (GES 30/70 Class/Exam Split, Class-Isolated Writes, Child-Isolated Reads)
+    match /results/{resultId} {
+      allow read: if isSchoolAdmin(resource.data.schoolId) ||
+        isAssignedTeacher(resource.data.schoolId, resource.data.classId) ||
+        isLinkedParent(resource.data.schoolId, resource.data.studentId) ||
+        isOwningStudent(resource.data.schoolId, resource.data.studentId);
+
+      allow create: if (isSchoolAdmin(request.resource.data.schoolId) ||
+          (isAssignedTeacher(request.resource.data.schoolId, request.resource.data.classId) &&
+           request.resource.data.teacherUid == request.auth.uid)) &&
+        isValidResult(request.resource.data, resultId);
+
+      allow update: if (isSchoolAdmin(request.resource.data.schoolId) ||
+          (isAssignedTeacher(request.resource.data.schoolId, request.resource.data.classId) &&
+           request.resource.data.teacherUid == request.auth.uid)) &&
+        isValidResult(request.resource.data, resultId) &&
+        areImmutableFieldsUnchanged(['id', 'schoolId', 'studentId', 'classId']);
+
+      allow delete: if isSchoolAdmin(resource.data.schoolId);
+    }
+
+    // 14. Assignments
+    match /assignments/{assignmentId} {
+      allow read: if isSchoolMember(resource.data.schoolId) || isPlatformAdmin();
+
+      allow create: if (isSchoolAdmin(request.resource.data.schoolId) ||
+          (isAssignedTeacher(request.resource.data.schoolId, request.resource.data.classId) &&
+           request.resource.data.teacherUid == request.auth.uid)) &&
+        isValidAssignment(request.resource.data, assignmentId);
+
+      allow update: if (isSchoolAdmin(request.resource.data.schoolId) ||
+          (isAssignedTeacher(request.resource.data.schoolId, request.resource.data.classId) &&
+           resource.data.teacherUid == request.auth.uid)) &&
+        isValidAssignment(request.resource.data, assignmentId) &&
+        areImmutableFieldsUnchanged(['id', 'schoolId', 'classId', 'teacherUid', 'createdAt']);
+
+      allow delete: if isSchoolAdmin(resource.data.schoolId) ||
+        (isAssignedTeacher(resource.data.schoolId, resource.data.classId) &&
+         resource.data.teacherUid == request.auth.uid);
+    }
+
+    // 15. Announcements
+    match /announcements/{announcementId} {
+      allow read: if isSchoolMember(resource.data.schoolId) || isPlatformAdmin();
+
+      allow create: if (isSchoolAdmin(request.resource.data.schoolId) ||
+          isSchoolTeacher(request.resource.data.schoolId)) &&
+        isValidAnnouncement(request.resource.data, announcementId) &&
+        request.resource.data.authorUid == request.auth.uid;
+
+      allow update: if (isSchoolAdmin(resource.data.schoolId) ||
+          (isSchoolTeacher(resource.data.schoolId) &&
+           resource.data.authorUid == request.auth.uid)) &&
+        isValidAnnouncement(request.resource.data, announcementId) &&
+        areImmutableFieldsUnchanged(['id', 'schoolId', 'authorUid', 'createdAt']);
+
+      allow delete: if isSchoolAdmin(resource.data.schoolId) ||
+        (isSchoolTeacher(resource.data.schoolId) &&
+         resource.data.authorUid == request.auth.uid);
+    }
+
+    // 16. Audit Logs (Append-Only for Admins)
+    match /audit_logs/{logId} {
+      allow read: if isSchoolAdmin(resource.data.schoolId) || isPlatformAdmin();
+      allow create: if (isSchoolAdmin(request.resource.data.schoolId) || isPlatformAdmin()) &&
+        isValidAuditLog(request.resource.data, logId) &&
+        request.resource.data.actorUid == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    // Default Deny Catch-All
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

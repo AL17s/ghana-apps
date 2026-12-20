@@ -1,0 +1,2 @@
+# MVP — DeliveryAddress GH (12 Screens & Routes)
+My addresses (`/`), Add address (`/add`), Address details (`/address/:id`), GhanaPost GPS (`/gps`), Coordinates (`/coordinates`), Landmark (`/landmark`), Building description (`/building`), Entrance photo link (`/photo`), Delivery instructions (`/instructions`), Share address (`/share`), Active share links (`/links`), Isolated courier share view (`/s/:token`), Settings (`/settings`).

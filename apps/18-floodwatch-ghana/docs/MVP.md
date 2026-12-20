@@ -1,0 +1,2 @@
+# MVP, Data Model, Security, Test Plan, Roadmap & Changelog — FloodWatch Ghana
+Refer to `AGENTS.md`, `DECISIONS.md`, and `PRODUCT_SPEC.md` for architecture, 9 Firestore collections (`users`, `flood_reports`, `locations`, `roads`, `severity_levels`, `photo_links`, `community_confirmations`, `alerts`, `official_updates`, plus `audit_logs`), security boundaries, Spark quota (~4,200 reads/day for 100 DAU — 8.4% of 50k limit), and unit + emulator tests.

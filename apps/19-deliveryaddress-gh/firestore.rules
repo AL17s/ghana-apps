@@ -1,0 +1,471 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // Collection: users
+    // Document ID: {uid}
+    // Fields:
+    //   - uid: string (required, immutable, must match {uid})
+    //   - email: string (required, <= 254 chars, empty or valid email format)
+    //   - displayName: string (required, 1..100 chars)
+    //   - role: string (required, 'individual_user' | 'business_user' | 'administrator'; self-create restricted to individual_user/business_user)
+    //   - createdAt: string (required, immutable, ISO 8601 date string, <= 40 chars)
+    //   - updatedAt: string (required, ISO 8601 date string, <= 40 chars)
+    //
+    // Collection: addresses
+    // Document ID: {addressId}
+    // Fields:
+    //   - id: string (required, immutable, must match {addressId}, 1..100 chars)
+    //   - ownerUid: string (required, immutable, must match request.auth.uid)
+    //   - label: string (required, 1..100 chars)
+    //   - ghanaPostGps: string (required, matches ^[A-Z]{2}-\d{3,4}-\d{4}$)
+    //   - area: string (required, 1..120 chars)
+    //   - city: string (required, 1..80 chars)
+    //   - region: string (required, 1..80 chars)
+    //   - lat: number (required, -90..90)
+    //   - lng: number (required, -180..180)
+    //   - landmark: string (required, <= 500 chars)
+    //   - buildingDescription: string (required, <= 500 chars)
+    //   - entrancePhotoLink: string (optional, <= 500 chars, matches ^https://.*)
+    //   - deliveryInstructions: string (required, <= 500 chars)
+    //   - updatedAt: string (required, ISO 8601 date string, <= 40 chars)
+    //
+    // Collection: landmarks
+    // Document ID: {landmarkId}
+    // Fields:
+    //   - id: string (optional, <= 100 chars, if present must match {landmarkId})
+    //   - ownerUid: string (required, immutable, must match request.auth.uid)
+    //   - addressId: string (optional, <= 100 chars)
+    //   - label / title / landmark / description: string (optional, <= 500 chars)
+    //   - ghanaPostGps: string (optional, matches ^[A-Z]{2}-\d{3,4}-\d{4}$)
+    //   - entrancePhotoLink: string (optional, <= 500 chars, matches ^https://.*)
+    //   - lat: number (optional, -90..90), lng: number (optional, -180..180)
+    //   - createdAt / updatedAt: string (optional, ISO 8601 date string, <= 40 chars)
+    //
+    // Collection: delivery_notes
+    // Document ID: {noteId}
+    // Fields:
+    //   - id: string (optional, <= 100 chars, if present must match {noteId})
+    //   - ownerUid: string (required, immutable, must match request.auth.uid)
+    //   - addressId: string (optional, <= 100 chars)
+    //   - title / note / deliveryInstructions: string (optional, <= 500 chars)
+    //   - ghanaPostGps: string (optional, matches ^[A-Z]{2}-\d{3,4}-\d{4}$)
+    //   - entrancePhotoLink: string (optional, <= 500 chars, matches ^https://.*)
+    //   - createdAt / updatedAt: string (optional, ISO 8601 date string, <= 40 chars)
+    //
+    // Collection: settings
+    // Document ID: {uid}
+    // Fields:
+    //   - uid: string (required, immutable, must match {uid})
+    //   - defaultExpiryHours: number (required, 1..720)
+    //   - requireHttpsPhotos: bool (required)
+    //   - updatedAt: string (required, ISO 8601 date string, <= 40 chars)
+    //
+    // Collection: shared_addresses (Single-Snapshot Isolation)
+    // Document ID: {token} (>= 24 chars, <= 128 chars)
+    // Fields:
+    //   - token: string (required, immutable, must match {token}, 24..128 chars)
+    //   - label: string (required, immutable, 1..100 chars)
+    //   - area: string (required, immutable, 1..120 chars)
+    //   - city: string (required, immutable, 1..80 chars)
+    //   - ghanaPostGps: string (optional, immutable, matches ^[A-Z]{2}-\d{3,4}-\d{4}$)
+    //   - lat: number (optional, immutable, -90..90)
+    //   - lng: number (optional, immutable, -180..180)
+    //   - landmark: string (optional, immutable, <= 500 chars)
+    //   - buildingDescription: string (optional, immutable, <= 500 chars)
+    //   - entrancePhotoLink: string (optional, immutable, <= 500 chars, matches ^https://.*)
+    //   - deliveryInstructions: string (optional, immutable, <= 500 chars)
+    //   - expiresAt: string (required, immutable, ISO 8601 date string, <= 40 chars)
+    //   - revoked: bool (required, false on create, only transitions to true on update)
+    //   - createdAt: string (required, immutable, ISO 8601 date string, <= 40 chars)
+    //   - MUST NOT contain ownerUid or addressId
+    //
+    // Collection: share_tokens
+    // Document ID: {token} (>= 24 chars, <= 128 chars)
+    // Fields:
+    //   - token: string (required, immutable, must match {token}, 24..128 chars)
+    //   - ownerUid: string (required, immutable, must match request.auth.uid on create)
+    //   - addressId: string (required, immutable, 1..100 chars)
+    //   - addressLabel: string (required, immutable, 1..100 chars)
+    //   - expiresAt: string (required, immutable, ISO 8601 date string, <= 40 chars)
+    //   - revoked: bool (required, false on create, only transitions to true on update)
+    //   - createdAt: string (required, immutable, ISO 8601 date string, <= 40 chars)
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isDocOwner() {
+      return isAuthenticated() && request.auth.uid == resource.data.ownerUid;
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == resource.data.uid;
+    }
+
+    function isAdmin() {
+      return isAuthenticated() && (
+        ('role' in request.auth.token && request.auth.token.role == 'administrator') ||
+        ('admin' in request.auth.token && request.auth.token.admin == true) ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'administrator')
+      );
+    }
+
+    function isShareTokenOwner(token) {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/share_tokens/$(token)) &&
+        get(/databases/$(database)/documents/share_tokens/$(token)).data.ownerUid == request.auth.uid;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() <= 254 &&
+        email.matches('^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$');
+    }
+
+    function isValidDateString(dateStr) {
+      return dateStr is string &&
+        dateStr.size() >= 19 &&
+        dateStr.size() <= 40 &&
+        dateStr.matches('^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?(Z|[+-]\\d{2}:\\d{2})?$');
+    }
+
+    function isValidGhanaPostGps(code) {
+      return code is string &&
+        code.matches('^[A-Z]{2}-\\d{3,4}-\\d{4}$');
+    }
+
+    function isValidHttpsLink(url) {
+      return url is string &&
+        url.size() >= 9 &&
+        url.size() <= 500 &&
+        url.matches('^https://.*');
+    }
+
+    function isValidOptionalString(data, field, minLen, maxLen) {
+      return !(field in data) ||
+        (data[field] is string &&
+         data[field].size() >= minLen &&
+         data[field].size() <= maxLen);
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidUser(data, uid) {
+      return hasOnlyAllowedFields(['uid', 'email', 'displayName', 'role', 'createdAt', 'updatedAt']) &&
+        hasRequiredFields(['uid', 'email', 'displayName', 'role', 'createdAt', 'updatedAt']) &&
+        data.uid is string &&
+        data.uid == uid &&
+        data.email is string &&
+        data.email.size() <= 254 &&
+        (data.email == '' || isValidEmail(data.email)) &&
+        data.displayName is string &&
+        data.displayName.size() >= 1 &&
+        data.displayName.size() <= 100 &&
+        data.role in ['individual_user', 'business_user', 'administrator'] &&
+        isValidDateString(data.createdAt) &&
+        isValidDateString(data.updatedAt);
+    }
+
+    function isValidAddress(data, addressId) {
+      return hasOnlyAllowedFields([
+          'id', 'ownerUid', 'label', 'ghanaPostGps', 'area', 'city', 'region',
+          'lat', 'lng', 'landmark', 'buildingDescription', 'entrancePhotoLink',
+          'deliveryInstructions', 'updatedAt'
+        ]) &&
+        hasRequiredFields([
+          'id', 'ownerUid', 'label', 'ghanaPostGps', 'area', 'city', 'region',
+          'lat', 'lng', 'landmark', 'buildingDescription', 'deliveryInstructions', 'updatedAt'
+        ]) &&
+        data.id is string &&
+        data.id == addressId &&
+        data.id.size() >= 1 &&
+        data.id.size() <= 100 &&
+        data.ownerUid is string &&
+        data.ownerUid.size() >= 1 &&
+        data.ownerUid.size() <= 128 &&
+        data.label is string &&
+        data.label.size() >= 1 &&
+        data.label.size() <= 100 &&
+        isValidGhanaPostGps(data.ghanaPostGps) &&
+        data.area is string &&
+        data.area.size() >= 1 &&
+        data.area.size() <= 120 &&
+        data.city is string &&
+        data.city.size() >= 1 &&
+        data.city.size() <= 80 &&
+        data.region is string &&
+        data.region.size() >= 1 &&
+        data.region.size() <= 80 &&
+        data.lat is number &&
+        data.lat >= -90 &&
+        data.lat <= 90 &&
+        data.lng is number &&
+        data.lng >= -180 &&
+        data.lng <= 180 &&
+        data.landmark is string &&
+        data.landmark.size() <= 500 &&
+        data.buildingDescription is string &&
+        data.buildingDescription.size() <= 500 &&
+        (!('entrancePhotoLink' in data) || isValidHttpsLink(data.entrancePhotoLink)) &&
+        data.deliveryInstructions is string &&
+        data.deliveryInstructions.size() <= 500 &&
+        isValidDateString(data.updatedAt);
+    }
+
+    function isValidLandmark(data, landmarkId) {
+      return hasOnlyAllowedFields([
+          'id', 'ownerUid', 'addressId', 'label', 'title', 'landmark',
+          'description', 'ghanaPostGps', 'entrancePhotoLink', 'lat', 'lng',
+          'createdAt', 'updatedAt'
+        ]) &&
+        hasRequiredFields(['ownerUid']) &&
+        data.ownerUid is string &&
+        data.ownerUid.size() >= 1 &&
+        data.ownerUid.size() <= 128 &&
+        (!('id' in data) || (data.id is string && data.id == landmarkId && data.id.size() >= 1 && data.id.size() <= 100)) &&
+        isValidOptionalString(data, 'addressId', 1, 100) &&
+        isValidOptionalString(data, 'label', 0, 100) &&
+        isValidOptionalString(data, 'title', 0, 100) &&
+        isValidOptionalString(data, 'landmark', 0, 500) &&
+        isValidOptionalString(data, 'description', 0, 500) &&
+        (!('ghanaPostGps' in data) || isValidGhanaPostGps(data.ghanaPostGps)) &&
+        (!('entrancePhotoLink' in data) || isValidHttpsLink(data.entrancePhotoLink)) &&
+        (!('lat' in data) || (data.lat is number && data.lat >= -90 && data.lat <= 90)) &&
+        (!('lng' in data) || (data.lng is number && data.lng >= -180 && data.lng <= 180)) &&
+        (!('createdAt' in data) || isValidDateString(data.createdAt)) &&
+        (!('updatedAt' in data) || isValidDateString(data.updatedAt));
+    }
+
+    function isValidDeliveryNote(data, noteId) {
+      return hasOnlyAllowedFields([
+          'id', 'ownerUid', 'addressId', 'title', 'note',
+          'deliveryInstructions', 'ghanaPostGps', 'entrancePhotoLink',
+          'createdAt', 'updatedAt'
+        ]) &&
+        hasRequiredFields(['ownerUid']) &&
+        data.ownerUid is string &&
+        data.ownerUid.size() >= 1 &&
+        data.ownerUid.size() <= 128 &&
+        (!('id' in data) || (data.id is string && data.id == noteId && data.id.size() >= 1 && data.id.size() <= 100)) &&
+        isValidOptionalString(data, 'addressId', 1, 100) &&
+        isValidOptionalString(data, 'title', 0, 100) &&
+        isValidOptionalString(data, 'note', 0, 500) &&
+        isValidOptionalString(data, 'deliveryInstructions', 0, 500) &&
+        (!('ghanaPostGps' in data) || isValidGhanaPostGps(data.ghanaPostGps)) &&
+        (!('entrancePhotoLink' in data) || isValidHttpsLink(data.entrancePhotoLink)) &&
+        (!('createdAt' in data) || isValidDateString(data.createdAt)) &&
+        (!('updatedAt' in data) || isValidDateString(data.updatedAt));
+    }
+
+    function isValidSettings(data, uid) {
+      return hasOnlyAllowedFields(['uid', 'defaultExpiryHours', 'requireHttpsPhotos', 'updatedAt']) &&
+        hasRequiredFields(['uid', 'defaultExpiryHours', 'requireHttpsPhotos', 'updatedAt']) &&
+        data.uid is string &&
+        data.uid == uid &&
+        data.defaultExpiryHours is number &&
+        data.defaultExpiryHours >= 1 &&
+        data.defaultExpiryHours <= 720 &&
+        data.requireHttpsPhotos is bool &&
+        isValidDateString(data.updatedAt);
+    }
+
+    function isValidSharedAddress(data, token) {
+      return hasOnlyAllowedFields([
+          'token', 'label', 'area', 'city', 'ghanaPostGps', 'lat', 'lng',
+          'landmark', 'buildingDescription', 'entrancePhotoLink',
+          'deliveryInstructions', 'expiresAt', 'revoked', 'createdAt'
+        ]) &&
+        hasRequiredFields(['token', 'label', 'area', 'city', 'expiresAt', 'revoked', 'createdAt']) &&
+        !('ownerUid' in data) &&
+        !('addressId' in data) &&
+        data.token is string &&
+        data.token == token &&
+        token.size() >= 24 &&
+        token.size() <= 128 &&
+        data.label is string &&
+        data.label.size() >= 1 &&
+        data.label.size() <= 100 &&
+        data.area is string &&
+        data.area.size() >= 1 &&
+        data.area.size() <= 120 &&
+        data.city is string &&
+        data.city.size() >= 1 &&
+        data.city.size() <= 80 &&
+        (!('ghanaPostGps' in data) || isValidGhanaPostGps(data.ghanaPostGps)) &&
+        (!('lat' in data) || (data.lat is number && data.lat >= -90 && data.lat <= 90)) &&
+        (!('lng' in data) || (data.lng is number && data.lng >= -180 && data.lng <= 180)) &&
+        isValidOptionalString(data, 'landmark', 0, 500) &&
+        isValidOptionalString(data, 'buildingDescription', 0, 500) &&
+        (!('entrancePhotoLink' in data) || isValidHttpsLink(data.entrancePhotoLink)) &&
+        isValidOptionalString(data, 'deliveryInstructions', 0, 500) &&
+        isValidDateString(data.expiresAt) &&
+        data.revoked is bool &&
+        isValidDateString(data.createdAt);
+    }
+
+    function isValidShareToken(data, token) {
+      return hasOnlyAllowedFields([
+          'token', 'ownerUid', 'addressId', 'addressLabel', 'expiresAt', 'revoked', 'createdAt'
+        ]) &&
+        hasRequiredFields([
+          'token', 'ownerUid', 'addressId', 'addressLabel', 'expiresAt', 'revoked', 'createdAt'
+        ]) &&
+        data.token is string &&
+        data.token == token &&
+        token.size() >= 24 &&
+        token.size() <= 128 &&
+        data.ownerUid is string &&
+        data.ownerUid.size() >= 1 &&
+        data.ownerUid.size() <= 128 &&
+        data.addressId is string &&
+        data.addressId.size() >= 1 &&
+        data.addressId.size() <= 100 &&
+        data.addressLabel is string &&
+        data.addressLabel.size() >= 1 &&
+        data.addressLabel.size() <= 100 &&
+        isValidDateString(data.expiresAt) &&
+        data.revoked is bool &&
+        isValidDateString(data.createdAt);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Users: strictly owner or admin read; self-create restricted to non-admin roles
+    match /users/{uid} {
+      allow get: if isOwner(uid) || isAdmin();
+      allow list: if isAdmin();
+      allow create: if isAuthenticated() &&
+        uidUnchanged() &&
+        isValidUser(request.resource.data, uid) &&
+        ((isOwner(uid) && request.resource.data.role in ['individual_user', 'business_user']) || isAdmin());
+      allow update: if isAuthenticated() &&
+        uidNotModified() &&
+        isValidUser(request.resource.data, uid) &&
+        areImmutableFieldsUnchanged(['uid', 'createdAt']) &&
+        ((isOwner(uid) && request.resource.data.role == resource.data.role) || isAdmin());
+      allow delete: if isAdmin();
+    }
+
+    // Private saved addresses: strictly owner-only (admins cannot read/list other users' addresses)
+    match /addresses/{addressId} {
+      allow read: if isDocOwner();
+      allow create: if isAuthenticated() &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        isValidAddress(request.resource.data, addressId);
+      allow update: if isDocOwner() &&
+        isValidAddress(request.resource.data, addressId) &&
+        areImmutableFieldsUnchanged(['id', 'ownerUid']);
+      allow delete: if isDocOwner();
+    }
+
+    // Private landmarks: strictly owner-only (no admin override)
+    match /landmarks/{landmarkId} {
+      allow read: if isDocOwner();
+      allow create: if isAuthenticated() &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        isValidLandmark(request.resource.data, landmarkId);
+      allow update: if isDocOwner() &&
+        isValidLandmark(request.resource.data, landmarkId) &&
+        areImmutableFieldsUnchanged(['id', 'ownerUid']);
+      allow delete: if isDocOwner();
+    }
+
+    // Private delivery notes: strictly owner-only (no admin override)
+    match /delivery_notes/{noteId} {
+      allow read: if isDocOwner();
+      allow create: if isAuthenticated() &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        isValidDeliveryNote(request.resource.data, noteId);
+      allow update: if isDocOwner() &&
+        isValidDeliveryNote(request.resource.data, noteId) &&
+        areImmutableFieldsUnchanged(['id', 'ownerUid']);
+      allow delete: if isDocOwner();
+    }
+
+    // Private user settings: strictly owner-only (no admin override)
+    match /settings/{uid} {
+      allow read: if isOwner(uid);
+      allow create: if isOwner(uid) &&
+        uidUnchanged() &&
+        isValidSettings(request.resource.data, uid);
+      allow update: if isOwner(uid) &&
+        uidNotModified() &&
+        isValidSettings(request.resource.data, uid) &&
+        areImmutableFieldsUnchanged(['uid']);
+      allow delete: if isOwner(uid);
+    }
+
+    // Isolated public courier snapshots: single-doc get ONLY when not revoked (or owner), list strictly forbidden
+    match /shared_addresses/{token} {
+      allow get: if (resource != null && resource.data.revoked == false) || isShareTokenOwner(token);
+      allow list: if false;
+      allow create: if isAuthenticated() &&
+        isValidSharedAddress(request.resource.data, token) &&
+        request.resource.data.revoked == false &&
+        (!exists(/databases/$(database)/documents/share_tokens/$(token)) ||
+         get(/databases/$(database)/documents/share_tokens/$(token)).data.ownerUid == request.auth.uid);
+      allow update: if (isShareTokenOwner(token) || isAdmin()) &&
+        isValidSharedAddress(request.resource.data, token) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['revoked']) &&
+        request.resource.data.revoked == true;
+      allow delete: if false;
+    }
+
+    // Private share token metadata linking token to ownerUid and addressId
+    match /share_tokens/{token} {
+      allow read: if isDocOwner() || isAdmin();
+      allow create: if isAuthenticated() &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        request.resource.data.revoked == false &&
+        isValidShareToken(request.resource.data, token);
+      allow update: if (isDocOwner() || isAdmin()) &&
+        isValidShareToken(request.resource.data, token) &&
+        areImmutableFieldsUnchanged(['token', 'ownerUid', 'addressId', 'addressLabel', 'expiresAt', 'createdAt']) &&
+        request.resource.data.revoked == true;
+      allow delete: if false;
+    }
+
+    // Default deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

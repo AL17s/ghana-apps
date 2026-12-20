@@ -1,0 +1,540 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // Collection: users
+    // Document ID: {uid} (Firebase Auth UID)
+    // Fields:
+    //   - uid: string (required, immutable, == docId, 1..128 chars)
+    //   - email: string (required, <= 254 chars, valid email or empty)
+    //   - displayName: string (required, 1..100 chars)
+    //   - role: string (required, enum: public_user | community_reporter | moderator | verified_authority | administrator)
+    //   - createdAt: string (ISO 8601) or timestamp (required, immutable)
+    //   - updatedAt: string (ISO 8601) or timestamp (required)
+    //
+    // Collection: locations
+    // Document ID: {id}
+    // Fields:
+    //   - id: string (required, immutable, == docId, 1..64 chars)
+    //   - name: string (required, 1..120 chars)
+    //   - corridor: string (required, 1..120 chars)
+    //   - city: string (required, 1..80 chars)
+    //   - region: string (required, 1..80 chars)
+    //
+    // Collection: roads
+    // Document ID: {id}
+    // Fields:
+    //   - id: string (required, immutable, == docId, 1..64 chars)
+    //   - name: string (required, 1..150 chars)
+    //   - locationId: string (required, 1..64 chars)
+    //   - corridorType: string (required, enum: highway | arterial | bridge_underpass)
+    //
+    // Collection: severity_levels
+    // Document ID: {id}
+    // Fields:
+    //   - id: string (optional, immutable, == docId, 1..64 chars)
+    //   - key: string (optional, enum: ankle_deep | knee_deep | waist_deep | flash_surge)
+    //   - label: string (required, 1..100 chars)
+    //   - description: string (optional, <= 500 chars)
+    //   - guidance: string (optional, <= 500 chars)
+    //   - order: int (optional, 0..100)
+    //
+    // Collection: flood_reports
+    // Document ID: {reportId}
+    // Fields:
+    //   - id: string (required, immutable, == docId, 1..64 chars)
+    //   - reporterUid: string (required, immutable, == auth.uid on create, 1..128 chars)
+    //   - locationId: string (required, immutable, 1..64 chars)
+    //   - locationName: string (required, immutable, 1..120 chars)
+    //   - roadId: string (required, immutable, 1..64 chars)
+    //   - roadName: string (required, immutable, 1..150 chars)
+    //   - severity: string (required, enum: ankle_deep | knee_deep | waist_deep | flash_surge)
+    //   - note: string (required, immutable, 0..1000 chars)
+    //   - photoLink: string (optional, immutable, https:// URL, <= 2048 chars)
+    //   - aiSuggestedSeverity: string (optional, immutable, enum: ankle_deep | knee_deep | waist_deep | flash_surge)
+    //   - aiConfidenceLabel: string (optional, immutable, must equal 'unverified')
+    //   - reportedAt: string (ISO 8601) or timestamp (required, immutable)
+    //   - moderationStatus: string (required, 'active' on create, enum: active | hidden)
+    //
+    // Collection: photo_links
+    // Document ID: {id}
+    // Fields:
+    //   - id: string (optional, immutable, == docId, 1..64 chars)
+    //   - reportId: string (optional, immutable, 1..64 chars)
+    //   - uploaderUid: string (optional, immutable, == auth.uid on create, 1..128 chars)
+    //   - uid: string (optional, immutable, == auth.uid on create, 1..128 chars)
+    //   - photoUrl: string (required, immutable, https:// URL, <= 2048 chars)
+    //   - aiLabel: string (optional, must equal 'unverified')
+    //   - aiSuggestedSeverity: string (optional, enum: ankle_deep | knee_deep | waist_deep | flash_surge)
+    //   - createdAt: string (ISO 8601) or timestamp (optional, immutable)
+    //
+    // Collection: community_confirmations
+    // Document ID: {id} ({reportId}_{uid})
+    // Fields:
+    //   - id: string (required, == docId, == reportId + '_' + uid, 1..200 chars)
+    //   - reportId: string (required, 1..64 chars)
+    //   - uid: string (required, == auth.uid, 1..128 chars)
+    //   - kind: string (required, enum: still_flooded | water_receded)
+    //   - note: string (required, 0..500 chars)
+    //   - createdAt: string (ISO 8601) or timestamp (required)
+    //
+    // Collection: alerts
+    // Document ID: {id}
+    // Fields:
+    //   - id: string (required, immutable, == docId, 1..64 chars)
+    //   - locationId: string (required, 1..64 chars)
+    //   - locationName: string (required, 1..120 chars)
+    //   - title: string (required, 1..200 chars)
+    //   - severity: string (required, enum: ankle_deep | knee_deep | waist_deep | flash_surge)
+    //   - issuedByLabel: string (required, 1..120 chars)
+    //   - authorityConfirmed: bool (optional, false unless verificationStatus == 'verified')
+    //   - active: bool (optional)
+    //   - submittedByUid: string (optional/required for authority, immutable, 1..128 chars)
+    //   - verificationStatus: string (required, enum: pending | verified | rejected)
+    //   - verifiedByUid: string (optional, staff uid, 1..128 chars)
+    //   - issuedAt: string (ISO 8601) or timestamp (required, immutable)
+    //
+    // Collection: official_updates
+    // Document ID: {id}
+    // Fields:
+    //   - id: string (required, immutable, == docId, 1..64 chars)
+    //   - authorityName: string (required, 1..120 chars)
+    //   - roadId: string (required, 1..64 chars)
+    //   - roadName: string (required, 1..150 chars)
+    //   - passabilityOverride: string (required, enum: CLOSED | PASSABLE | CAUTION)
+    //   - message: string (required, 1..1000 chars)
+    //   - submittedByUid: string (required, immutable, == auth.uid on create, 1..128 chars)
+    //   - verificationStatus: string (required, enum: pending | verified | rejected)
+    //   - verifiedByUid: string (optional, staff uid, 1..128 chars)
+    //   - publishedAt: string (ISO 8601) or timestamp (required, immutable)
+    //
+    // Collection: audit_logs
+    // Document ID: {id}
+    // Fields:
+    //   - id: string (optional, == docId, 1..64 chars)
+    //   - actorUid: string (required, == auth.uid, 1..128 chars)
+    //   - actorRole: string (optional, enum: moderator | administrator)
+    //   - action: string (required, 1..100 chars)
+    //   - targetCollection: string (optional, 1..64 chars)
+    //   - targetId: string (optional, 1..128 chars)
+    //   - details / reason / summary: string (optional, 0..1000 chars)
+    //   - createdAt / timestamp: string (ISO 8601) or timestamp (at least one required)
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasUserRole(roles) {
+      return isAuthenticated() && (
+        ('role' in request.auth.token && request.auth.token.role in roles) ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in roles)
+      );
+    }
+
+    function isStaff() {
+      return hasUserRole(['moderator', 'administrator']);
+    }
+
+    function isAdmin() {
+      return hasUserRole(['administrator']);
+    }
+
+    function isVerifiedAuthority() {
+      return hasUserRole(['verified_authority']);
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function validStringLength(field, minLen, maxLen) {
+      return request.resource.data[field] is string &&
+        request.resource.data[field].size() >= minLen &&
+        request.resource.data[field].size() <= maxLen;
+    }
+
+    function isValidOptionalString(field, minLen, maxLen) {
+      return !(field in request.resource.data) ||
+        (request.resource.data[field] is string &&
+         request.resource.data[field].size() >= minLen &&
+         request.resource.data[field].size() <= maxLen);
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() <= 254 &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidHttpsUrl(url) {
+      return url is string &&
+        url.size() >= 10 &&
+        url.size() <= 2048 &&
+        url.matches("^https://[^\\s]+");
+    }
+
+    function isValidDateString(dateStr) {
+      return dateStr is string &&
+        dateStr.size() >= 19 &&
+        dateStr.size() <= 40 &&
+        dateStr.matches("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})?$");
+    }
+
+    function isValidTimestampOrIso(val) {
+      return val is timestamp || isValidDateString(val);
+    }
+
+    function isValidSeverity(val) {
+      return val is string &&
+        val in ['ankle_deep', 'knee_deep', 'waist_deep', 'flash_surge'];
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in BOTH create and update)
+    // ===============================================================
+
+    function isValidUser(data, uid) {
+      return hasRequiredFields(['uid', 'email', 'displayName', 'role', 'createdAt', 'updatedAt']) &&
+        hasOnlyAllowedFields(['uid', 'email', 'displayName', 'role', 'createdAt', 'updatedAt']) &&
+        data.uid is string && data.uid == uid && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+        data.email is string && data.email.size() <= 254 &&
+        (data.email.size() == 0 || isValidEmail(data.email)) &&
+        validStringLength('displayName', 1, 100) &&
+        data.role is string &&
+        data.role in ['public_user', 'community_reporter', 'moderator', 'verified_authority', 'administrator'] &&
+        isValidTimestampOrIso(data.createdAt) &&
+        isValidTimestampOrIso(data.updatedAt);
+    }
+
+    function isValidLocation(data, docId) {
+      return hasRequiredFields(['id', 'name', 'corridor', 'city', 'region']) &&
+        hasOnlyAllowedFields(['id', 'name', 'corridor', 'city', 'region']) &&
+        data.id is string && data.id == docId && data.id.size() >= 1 && data.id.size() <= 64 &&
+        validStringLength('name', 1, 120) &&
+        validStringLength('corridor', 1, 120) &&
+        validStringLength('city', 1, 80) &&
+        validStringLength('region', 1, 80);
+    }
+
+    function isValidRoad(data, docId) {
+      return hasRequiredFields(['id', 'name', 'locationId', 'corridorType']) &&
+        hasOnlyAllowedFields(['id', 'name', 'locationId', 'corridorType']) &&
+        data.id is string && data.id == docId && data.id.size() >= 1 && data.id.size() <= 64 &&
+        validStringLength('name', 1, 150) &&
+        validStringLength('locationId', 1, 64) &&
+        data.corridorType is string &&
+        data.corridorType in ['highway', 'arterial', 'bridge_underpass'];
+    }
+
+    function isValidSeverityLevel(data, docId) {
+      return hasRequiredFields(['label']) &&
+        hasOnlyAllowedFields(['id', 'key', 'label', 'description', 'guidance', 'order']) &&
+        (!('id' in data) || (data.id is string && data.id == docId && data.id.size() >= 1 && data.id.size() <= 64)) &&
+        (!('key' in data) || isValidSeverity(data.key)) &&
+        validStringLength('label', 1, 100) &&
+        isValidOptionalString('description', 0, 500) &&
+        isValidOptionalString('guidance', 0, 500) &&
+        (!('order' in data) || (data.order is int && data.order >= 0 && data.order <= 100));
+    }
+
+    function isValidFloodReport(data, reportId) {
+      return hasRequiredFields([
+          'id', 'reporterUid', 'locationId', 'locationName',
+          'roadId', 'roadName', 'severity', 'note', 'reportedAt', 'moderationStatus'
+        ]) &&
+        hasOnlyAllowedFields([
+          'id', 'reporterUid', 'locationId', 'locationName',
+          'roadId', 'roadName', 'severity', 'note', 'photoLink',
+          'aiSuggestedSeverity', 'aiConfidenceLabel', 'reportedAt', 'moderationStatus'
+        ]) &&
+        data.id is string && data.id == reportId && data.id.size() >= 1 && data.id.size() <= 64 &&
+        validStringLength('reporterUid', 1, 128) &&
+        validStringLength('locationId', 1, 64) &&
+        validStringLength('locationName', 1, 120) &&
+        validStringLength('roadId', 1, 64) &&
+        validStringLength('roadName', 1, 150) &&
+        isValidSeverity(data.severity) &&
+        validStringLength('note', 0, 1000) &&
+        (!('photoLink' in data) || isValidHttpsUrl(data.photoLink)) &&
+        (!('aiSuggestedSeverity' in data) || isValidSeverity(data.aiSuggestedSeverity)) &&
+        (!('aiConfidenceLabel' in data) || data.aiConfidenceLabel == 'unverified') &&
+        isValidTimestampOrIso(data.reportedAt) &&
+        data.moderationStatus is string &&
+        data.moderationStatus in ['active', 'hidden'];
+    }
+
+    function isValidPhotoLink(data, docId) {
+      return hasRequiredFields(['photoUrl']) &&
+        hasOnlyAllowedFields([
+          'id', 'reportId', 'uploaderUid', 'uid', 'photoUrl',
+          'aiLabel', 'aiSuggestedSeverity', 'createdAt'
+        ]) &&
+        (!('id' in data) || (data.id is string && data.id == docId && data.id.size() >= 1 && data.id.size() <= 64)) &&
+        isValidOptionalString('reportId', 1, 64) &&
+        isValidOptionalString('uploaderUid', 1, 128) &&
+        isValidOptionalString('uid', 1, 128) &&
+        isValidHttpsUrl(data.photoUrl) &&
+        (!('aiLabel' in data) || data.aiLabel == 'unverified') &&
+        (!('aiSuggestedSeverity' in data) || isValidSeverity(data.aiSuggestedSeverity)) &&
+        (!('createdAt' in data) || isValidTimestampOrIso(data.createdAt));
+    }
+
+    function isValidConfirmation(data, docId) {
+      return hasRequiredFields(['id', 'reportId', 'uid', 'kind', 'note', 'createdAt']) &&
+        hasOnlyAllowedFields(['id', 'reportId', 'uid', 'kind', 'note', 'createdAt']) &&
+        validStringLength('reportId', 1, 64) &&
+        validStringLength('uid', 1, 128) &&
+        data.id is string &&
+        data.id == docId &&
+        data.id == (data.reportId + '_' + data.uid) &&
+        data.id.size() <= 200 &&
+        data.kind is string &&
+        data.kind in ['still_flooded', 'water_receded'] &&
+        validStringLength('note', 0, 500) &&
+        isValidTimestampOrIso(data.createdAt);
+    }
+
+    function isValidAlert(data, docId) {
+      return hasRequiredFields([
+          'id', 'locationId', 'locationName', 'title', 'severity',
+          'issuedByLabel', 'verificationStatus', 'issuedAt'
+        ]) &&
+        hasOnlyAllowedFields([
+          'id', 'locationId', 'locationName', 'title', 'severity',
+          'issuedByLabel', 'authorityConfirmed', 'active', 'submittedByUid',
+          'verificationStatus', 'verifiedByUid', 'issuedAt'
+        ]) &&
+        data.id is string && data.id == docId && data.id.size() >= 1 && data.id.size() <= 64 &&
+        validStringLength('locationId', 1, 64) &&
+        validStringLength('locationName', 1, 120) &&
+        validStringLength('title', 1, 200) &&
+        isValidSeverity(data.severity) &&
+        validStringLength('issuedByLabel', 1, 120) &&
+        (!('authorityConfirmed' in data) || data.authorityConfirmed is bool) &&
+        (!('active' in data) || data.active is bool) &&
+        isValidOptionalString('submittedByUid', 1, 128) &&
+        data.verificationStatus is string &&
+        data.verificationStatus in ['pending', 'verified', 'rejected'] &&
+        (data.verificationStatus == 'verified' || !('authorityConfirmed' in data) || data.authorityConfirmed == false) &&
+        isValidOptionalString('verifiedByUid', 1, 128) &&
+        (!('verifiedByUid' in data) || data.verificationStatus in ['verified', 'rejected']) &&
+        isValidTimestampOrIso(data.issuedAt);
+    }
+
+    function isValidOfficialUpdate(data, docId) {
+      return hasRequiredFields([
+          'id', 'authorityName', 'roadId', 'roadName', 'passabilityOverride',
+          'message', 'submittedByUid', 'verificationStatus', 'publishedAt'
+        ]) &&
+        hasOnlyAllowedFields([
+          'id', 'authorityName', 'roadId', 'roadName', 'passabilityOverride',
+          'message', 'submittedByUid', 'verificationStatus', 'verifiedByUid', 'publishedAt'
+        ]) &&
+        data.id is string && data.id == docId && data.id.size() >= 1 && data.id.size() <= 64 &&
+        validStringLength('authorityName', 1, 120) &&
+        validStringLength('roadId', 1, 64) &&
+        validStringLength('roadName', 1, 150) &&
+        data.passabilityOverride is string &&
+        data.passabilityOverride in ['CLOSED', 'PASSABLE', 'CAUTION'] &&
+        validStringLength('message', 1, 1000) &&
+        validStringLength('submittedByUid', 1, 128) &&
+        data.verificationStatus is string &&
+        data.verificationStatus in ['pending', 'verified', 'rejected'] &&
+        isValidOptionalString('verifiedByUid', 1, 128) &&
+        (!('verifiedByUid' in data) || data.verificationStatus in ['verified', 'rejected']) &&
+        isValidTimestampOrIso(data.publishedAt);
+    }
+
+    function isValidAuditLog(data, docId) {
+      return hasRequiredFields(['actorUid', 'action']) &&
+        hasOnlyAllowedFields([
+          'id', 'actorUid', 'actorRole', 'action', 'targetCollection',
+          'targetId', 'details', 'reason', 'summary', 'createdAt', 'timestamp'
+        ]) &&
+        (!('id' in data) || (data.id is string && data.id == docId && data.id.size() >= 1 && data.id.size() <= 64)) &&
+        validStringLength('actorUid', 1, 128) &&
+        (!('actorRole' in data) || (data.actorRole is string && data.actorRole in ['moderator', 'administrator'])) &&
+        validStringLength('action', 1, 100) &&
+        isValidOptionalString('targetCollection', 1, 64) &&
+        isValidOptionalString('targetId', 1, 128) &&
+        isValidOptionalString('details', 0, 1000) &&
+        isValidOptionalString('reason', 0, 1000) &&
+        isValidOptionalString('summary', 0, 1000) &&
+        (('createdAt' in data && isValidTimestampOrIso(data.createdAt)) ||
+         ('timestamp' in data && isValidTimestampOrIso(data.timestamp))) &&
+        (!('createdAt' in data) || isValidTimestampOrIso(data.createdAt)) &&
+        (!('timestamp' in data) || isValidTimestampOrIso(data.timestamp));
+    }
+
+    function isValidVerificationTransition(prevStatus, nextStatus) {
+      return prevStatus == nextStatus ||
+        (prevStatus == 'pending' && nextStatus in ['verified', 'rejected']) ||
+        (prevStatus == 'verified' && nextStatus == 'rejected');
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. Users: PII protected; owner or staff read; self-create restricted to non-privileged roles
+    match /users/{uid} {
+      allow read: if isOwner(uid) || isStaff();
+      allow create: if isAuthenticated() &&
+        isValidUser(request.resource.data, uid) &&
+        ((isOwner(uid) && request.resource.data.role in ['public_user', 'community_reporter']) ||
+         isAdmin());
+      allow update: if isAuthenticated() &&
+        isValidUser(request.resource.data, uid) &&
+        areImmutableFieldsUnchanged(['uid', 'createdAt']) &&
+        ((isOwner(uid) && request.resource.data.role == resource.data.role) ||
+         isAdmin());
+      allow delete: if false;
+    }
+
+    // 2. Public reference data: Public read; staff write only
+    match /locations/{id} {
+      allow read: if true;
+      allow create: if isStaff() && isValidLocation(request.resource.data, id);
+      allow update: if isStaff() &&
+        isValidLocation(request.resource.data, id) &&
+        areImmutableFieldsUnchanged(['id']);
+      allow delete: if isStaff();
+    }
+
+    match /roads/{id} {
+      allow read: if true;
+      allow create: if isStaff() && isValidRoad(request.resource.data, id);
+      allow update: if isStaff() &&
+        isValidRoad(request.resource.data, id) &&
+        areImmutableFieldsUnchanged(['id']);
+      allow delete: if isStaff();
+    }
+
+    match /severity_levels/{id} {
+      allow read: if true;
+      allow create: if isStaff() && isValidSeverityLevel(request.resource.data, id);
+      allow update: if isStaff() &&
+        isValidSeverityLevel(request.resource.data, id) &&
+        areImmutableFieldsUnchanged(['id']);
+      allow delete: if isStaff();
+    }
+
+    // 3. Flood reports: Active public read (or staff); signed-in create; staff moderation/severity update only
+    match /flood_reports/{reportId} {
+      allow read: if isStaff() || resource.data.moderationStatus == 'active';
+      allow create: if isAuthenticated() &&
+        isValidFloodReport(request.resource.data, reportId) &&
+        request.resource.data.reporterUid == request.auth.uid &&
+        request.resource.data.moderationStatus == 'active';
+      allow update: if isStaff() &&
+        isValidFloodReport(request.resource.data, reportId) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['moderationStatus', 'severity']);
+      allow delete: if false;
+    }
+
+    // 4. Photo links: Public read; signed-in create with https:// URL and optional aiLabel == 'unverified'
+    match /photo_links/{id} {
+      allow read: if true;
+      allow create: if isAuthenticated() &&
+        isValidPhotoLink(request.resource.data, id) &&
+        (!('uploaderUid' in request.resource.data) || request.resource.data.uploaderUid == request.auth.uid) &&
+        (!('uid' in request.resource.data) || request.resource.data.uid == request.auth.uid);
+      allow update: if isStaff() &&
+        isValidPhotoLink(request.resource.data, id) &&
+        areImmutableFieldsUnchanged(['id', 'photoUrl', 'uploaderUid', 'uid', 'createdAt']);
+      allow delete: if isStaff();
+    }
+
+    // 5. Community confirmations: Public read; signed-in unique per-user create ({reportId}_{uid})
+    match /community_confirmations/{id} {
+      allow read: if true;
+      allow create: if isAuthenticated() &&
+        isValidConfirmation(request.resource.data, id) &&
+        request.resource.data.uid == request.auth.uid;
+      allow update: if false;
+      allow delete: if isStaff();
+    }
+
+    // 6. Alerts & Official Updates: Verified/public read (or staff/submitter); authority pending create or staff; staff verify/approve
+    match /alerts/{id} {
+      allow read: if resource.data.verificationStatus == 'verified' ||
+        isStaff() ||
+        (isAuthenticated() && 'submittedByUid' in resource.data && resource.data.submittedByUid == request.auth.uid);
+      allow create: if isValidAlert(request.resource.data, id) &&
+        ((isVerifiedAuthority() &&
+          'submittedByUid' in request.resource.data &&
+          request.resource.data.submittedByUid == request.auth.uid &&
+          request.resource.data.verificationStatus == 'pending' &&
+          !('verifiedByUid' in request.resource.data)) ||
+         (isStaff() &&
+          (!('submittedByUid' in request.resource.data) || request.resource.data.submittedByUid == request.auth.uid) &&
+          (!('verifiedByUid' in request.resource.data) || request.resource.data.verifiedByUid == request.auth.uid)));
+      allow update: if isStaff() &&
+        isValidAlert(request.resource.data, id) &&
+        areImmutableFieldsUnchanged(['id', 'submittedByUid', 'issuedAt']) &&
+        isValidVerificationTransition(resource.data.verificationStatus, request.resource.data.verificationStatus) &&
+        (!('verifiedByUid' in request.resource.data) ||
+         request.resource.data.verifiedByUid == request.auth.uid ||
+         areImmutableFieldsUnchanged(['verifiedByUid']));
+      allow delete: if false;
+    }
+
+    match /official_updates/{id} {
+      allow read: if resource.data.verificationStatus == 'verified' ||
+        isStaff() ||
+        (isAuthenticated() && resource.data.submittedByUid == request.auth.uid);
+      allow create: if isValidOfficialUpdate(request.resource.data, id) &&
+        request.resource.data.submittedByUid == request.auth.uid &&
+        ((isVerifiedAuthority() &&
+          request.resource.data.verificationStatus == 'pending' &&
+          !('verifiedByUid' in request.resource.data)) ||
+         (isStaff() &&
+          (!('verifiedByUid' in request.resource.data) || request.resource.data.verifiedByUid == request.auth.uid)));
+      allow update: if isStaff() &&
+        isValidOfficialUpdate(request.resource.data, id) &&
+        areImmutableFieldsUnchanged(['id', 'submittedByUid', 'publishedAt']) &&
+        isValidVerificationTransition(resource.data.verificationStatus, request.resource.data.verificationStatus) &&
+        (!('verifiedByUid' in request.resource.data) ||
+         request.resource.data.verifiedByUid == request.auth.uid ||
+         areImmutableFieldsUnchanged(['verifiedByUid']));
+      allow delete: if false;
+    }
+
+    // 7. Audit logs: Staff read; staff create with actorUid == auth.uid; immutable
+    match /audit_logs/{id} {
+      allow read: if isStaff();
+      allow create: if isStaff() &&
+        isValidAuditLog(request.resource.data, id) &&
+        request.resource.data.actorUid == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    // 8. Default deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

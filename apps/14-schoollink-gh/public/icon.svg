@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="SchoolLink GH">
+  <rect width="128" height="128" rx="28" fill="#1d4ed8" />
+  <path d="M64 26L20 48l44 22 44-22-44-22z" fill="#ffffff" />
+  <path d="M34 58v26c0 9 13 16 30 16s30-7 30-16V58L64 73 34 58z" fill="#fde047" />
+</svg>
