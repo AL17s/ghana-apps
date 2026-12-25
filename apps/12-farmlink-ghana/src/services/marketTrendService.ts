@@ -1,3 +1,4 @@
+import { isGeminiProxyConfigured, requestGeminiProxy } from '@ghana-apps/core';
 import { TrendSummary, summariseTrend } from '../domain/farmEngine';
 import { MarketPrice, Unit } from '../types';
 
@@ -6,15 +7,25 @@ export interface MarketTrendService {
   summarise(prices: readonly MarketPrice[], query: { cropId: string; unit: Unit }): Promise<TrendSummary>;
 }
 
-/**
- * AI is OFF. The Spark free plan has no backend to keep a Gemini key secret. The summary is built by
- * `summariseTrend`, which only reads stored market prices and says so when there is too little data.
- * If an AI provider is added later it must run server-side behind this interface, receive only the
- * stored price rows, never invent a price, and never promise that a buyer will be found.
- */
+const aiEnabled = import.meta.env.VITE_ENABLE_AI === 'true';
+
 export const marketTrendService: MarketTrendService = {
-  isAiEnabled: false,
+  isAiEnabled: aiEnabled,
   async summarise(prices, query) {
-    return summariseTrend(prices, query);
-  }
+    const deterministic = summariseTrend(prices, query);
+    if (!aiEnabled || !isGeminiProxyConfigured() || deterministic.direction === 'unknown') {
+      return deterministic;
+    }
+    const proxyRes = await requestGeminiProxy({
+      appId: '12-farmlink-ghana',
+      task: 'summarise_market_trend',
+      prompt: `Summarise stored farmgate prices for ${query.cropId} (${query.unit}) neutrally without promising buyers.`,
+      groundedData: { summary: deterministic },
+    });
+    if (!proxyRes) return deterministic;
+    return {
+      ...deterministic,
+      text: proxyRes.text,
+    };
+  },
 };

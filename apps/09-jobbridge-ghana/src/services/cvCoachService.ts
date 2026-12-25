@@ -1,3 +1,4 @@
+import { isGeminiProxyConfigured, requestGeminiProxy } from '@ghana-apps/core';
 import { compareCvWithJobDeterministic } from '../domain/jobEngine';
 import { CvComparisonResult, JobPosting } from '../types';
 
@@ -12,23 +13,36 @@ export interface CvCoachService {
 
 const aiFlagEnabled = import.meta.env.VITE_ENABLE_AI === 'true';
 
-/**
- * Spark Free-Plan Safe CV Coach Service:
- * AI is OFF by default (`VITE_ENABLE_AI=false`). No Gemini API key is ever embedded in client code.
- * Even when toggled in preview mode, this mock/grounded adapter delegates to deterministic skill
- * verification so qualifications are never fabricated and employers are never auto-labelled fraudulent.
- */
 export const cvCoachService: CvCoachService = {
   isAiEnabled: aiFlagEnabled,
   async compareCvToJob(job, rawCvText, declaredSkills) {
     const base = compareCvWithJobDeterministic(job, rawCvText, declaredSkills);
-    if (!aiFlagEnabled) {
-      return base;
+    if (!aiFlagEnabled) return base;
+
+    if (isGeminiProxyConfigured()) {
+      const proxyRes = await requestGeminiProxy({
+        appId: '09-jobbridge-ghana',
+        task: 'compare_cv_to_job',
+        prompt: `Give concise grounded interview advice for "${job.title}" in ${job.city} using only these matched (${base.matchedSkills.join(', ')}) and missing (${base.missingSkills.join(', ')}) skills.`,
+        groundedData: {
+          matchedSkills: base.matchedSkills,
+          missingSkills: base.missingSkills,
+          matchPercentage: base.matchPercentage,
+        },
+      });
+      if (proxyRes) {
+        return {
+          ...base,
+          interviewPracticeQuestions: [proxyRes.text, ...base.interviewPracticeQuestions],
+          providerLabel: `Cloud Run Gemini Proxy (${proxyRes.model}) — Grounded Non-Fabricated Skills`,
+        };
+      }
     }
+
     return {
       ...base,
       providerLabel:
-        'Mock Grounded Coach Preview (Spark Safe Mode — Connect Server-Held Gemini Key on Cloud Run to Enable Generative Rewrites)'
+        'Mock Grounded Coach Preview (Set VITE_GEMINI_PROXY_URL for Live Cloud Run Gemini)',
     };
-  }
+  },
 };

@@ -1,8 +1,8 @@
-import { formatGHS } from '@ghana-apps/core';
+import { formatGHS, isGeminiProxyConfigured, requestGeminiProxy } from '@ghana-apps/core';
 import type { ComputedRentCoverage, TenancyRecord } from '../types';
 
 export interface AgreementSummaryResult {
-  mode: 'DETERMINISTIC_FALLBACK' | 'AI_DISABLED';
+  mode: 'CLOUD_RUN_GEMINI_PROXY' | 'DETERMINISTIC_FALLBACK' | 'AI_DISABLED';
   disclaimer: string;
   bullets: string[];
 }
@@ -38,5 +38,41 @@ export function generateInformationalAgreementSummary(
     mode: isAgreementAiEnabled() ? 'DETERMINISTIC_FALLBACK' : 'AI_DISABLED',
     disclaimer,
     bullets,
+  };
+}
+
+export async function generateInformationalAgreementSummaryWithProxy(
+  tenancy: TenancyRecord,
+  coverage: ComputedRentCoverage,
+): Promise<AgreementSummaryResult> {
+  const fallback = generateInformationalAgreementSummary(tenancy, coverage);
+  if (!isAgreementAiEnabled() || !isGeminiProxyConfigured()) {
+    return fallback;
+  }
+
+  const response = await requestGeminiProxy({
+    appId: '04-rentright-gh',
+    task: 'summarize-agreement',
+    prompt:
+      'Explain these deterministic Ghana rent coverage figures in plain English without giving legal advice.',
+    groundedData: {
+      landlordName: tenancy.landlordName,
+      agreedMonthlyRent: formatGHS(tenancy.agreedMonthlyRentPesewas),
+      advanceMonthsAgreed: tenancy.advanceMonthsAgreed,
+      totalPaid: formatGHS(coverage.totalPaidPesewas),
+      fullMonthsCovered: coverage.fullMonthsCovered,
+      coverageEndDate: coverage.coverageEndDate ?? null,
+      nextRentDueDate: coverage.nextRentDueDate ?? null,
+    },
+  });
+
+  if (!response) {
+    return fallback;
+  }
+
+  return {
+    mode: 'CLOUD_RUN_GEMINI_PROXY',
+    disclaimer: response.disclaimer,
+    bullets: [response.text, ...fallback.bullets],
   };
 }

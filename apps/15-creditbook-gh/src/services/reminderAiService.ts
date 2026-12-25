@@ -1,4 +1,4 @@
-import { formatAccraDate, formatGHS } from '@ghana-apps/core';
+import { formatAccraDate, formatGHS, isGeminiProxyConfigured, requestGeminiProxy } from '@ghana-apps/core';
 
 export interface ReminderDraftInput {
   customerName: string;
@@ -10,7 +10,7 @@ export interface ReminderDraftInput {
 }
 
 export interface ReminderDraftOutput {
-  provider: 'deterministic-template' | 'mock-gemini-interface';
+  provider: 'deterministic-template' | 'mock-gemini-interface' | 'cloud-run-gemini-proxy';
   message: string;
   disclaimer?: string;
 }
@@ -45,5 +45,38 @@ export function generatePoliteReminder(input: ReminderDraftInput): ReminderDraft
   return {
     provider: 'deterministic-template',
     message: `Akwaaba / Good day ${input.customerName}, warm greetings from ${input.businessName}. Please this is a gentle reminder of your credit balance of ${formattedAmount}${dueText}. Kindly help us with full or partial payment by cash or MoMo when convenient. Medaase!`,
+  };
+}
+
+export async function generatePoliteReminderWithProxy(
+  input: ReminderDraftInput,
+): Promise<ReminderDraftOutput> {
+  const fallback = generatePoliteReminder(input);
+  if (!input.useAiMock || !isGeminiProxyConfigured()) {
+    return fallback;
+  }
+
+  const response = await requestGeminiProxy({
+    appId: '15-creditbook-gh',
+    task: 'draft-credit-reminder',
+    prompt:
+      'Draft a polite Ghana shop credit reminder SMS keeping exact GHS balance, customer name, business name, and due date.',
+    groundedData: {
+      customerName: input.customerName,
+      businessName: input.businessName,
+      balanceFormatted: formatGHS(input.balancePesewas),
+      dueDate: input.dueDate ? formatAccraDate(input.dueDate) : null,
+      tone: input.tone,
+    },
+  });
+
+  if (!response) {
+    return fallback;
+  }
+
+  return {
+    provider: 'cloud-run-gemini-proxy',
+    message: response.text,
+    disclaimer: response.disclaimer,
   };
 }

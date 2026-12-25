@@ -1,3 +1,4 @@
+import { isGeminiProxyConfigured, requestGeminiProxy } from '@ghana-apps/core';
 import { formatVerifiedStatutoryFee } from '../domain/govGuideEngine';
 import type { PublicServiceGuide, ServiceFeeTier, ServiceOfficeRecord } from '../types';
 
@@ -125,5 +126,41 @@ export function answerFromApprovedKnowledgeBase(
     answerText: `Verified Guide: ${bestService.title} (${bestService.agencyName}). Requirements: ${bestService.requirements.join('; ')}. Statutory Fees: ${feeSummary}. Verified Offices: ${officeSummary}. Official Portal: ${bestService.officialPortalUrl}`,
     sourceCitation: bestService.sourceCitation,
     lastVerifiedDate: bestService.lastVerifiedDate,
+  };
+}
+
+export async function answerFromApprovedKnowledgeBaseWithProxy(
+  ...args: Parameters<typeof answerFromApprovedKnowledgeBase>
+): Promise<GroundedAnswerResult & { viaProxy?: boolean }> {
+  const fallback = answerFromApprovedKnowledgeBase(...args);
+  if (
+    fallback.refusedOutsideKnowledgeBase ||
+    !isGovGuideAiEnabled() ||
+    !isGeminiProxyConfigured()
+  ) {
+    return fallback;
+  }
+
+  const response = await requestGeminiProxy({
+    appId: '08-govguide-gh',
+    task: 'answer-grounded-guide',
+    prompt:
+      'Summarize only the verified Ghana government procedure, statutory fees, and official offices provided without adding unverified fees or shortcuts.',
+    groundedData: {
+      matchedServiceId: fallback.matchedServiceId,
+      verifiedGuide: fallback.answerText,
+      sourceCitation: fallback.sourceCitation,
+      lastVerifiedDate: fallback.lastVerifiedDate,
+    },
+  });
+
+  if (!response) {
+    return fallback;
+  }
+
+  return {
+    ...fallback,
+    answerText: response.text,
+    viaProxy: true,
   };
 }

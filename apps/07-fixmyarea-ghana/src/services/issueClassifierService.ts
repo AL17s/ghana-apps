@@ -1,3 +1,5 @@
+import { isGeminiProxyConfigured, requestGeminiProxy } from '@ghana-apps/core';
+
 export function isIssueAiEnabled(): boolean {
   return import.meta.env.VITE_ENABLE_AI === 'true';
 }
@@ -27,4 +29,50 @@ export function suggestCategoryFromDescription(text: string): string {
     return 'cat-waste';
   }
   return 'cat-pothole';
+}
+
+export async function suggestCategoryWithProxy(
+  text: string,
+): Promise<{ categoryId: string; rationale: string }> {
+  const fallbackCategory = suggestCategoryFromDescription(text);
+  if (!isIssueAiEnabled() || !isGeminiProxyConfigured()) {
+    return {
+      categoryId: fallbackCategory,
+      rationale: 'Deterministic local keyword classification.',
+    };
+  }
+
+  const allowedCategories = [
+    'cat-pothole',
+    'cat-streetlight',
+    'cat-drain',
+    'cat-water-leak',
+    'cat-flooding',
+    'cat-waste',
+  ];
+
+  const response = await requestGeminiProxy({
+    appId: '07-fixmyarea-ghana',
+    task: 'classify-issue',
+    prompt:
+      'Select the single best allowed category ID for this civic issue description.',
+    groundedData: {
+      description: text.slice(0, 400),
+      allowedCategories,
+      fallbackCategory,
+    },
+  });
+
+  if (!response) {
+    return {
+      categoryId: fallbackCategory,
+      rationale: 'Deterministic local keyword fallback used.',
+    };
+  }
+
+  const matched = allowedCategories.find((cat) => response.text.includes(cat));
+  return {
+    categoryId: matched ?? fallbackCategory,
+    rationale: response.text,
+  };
 }

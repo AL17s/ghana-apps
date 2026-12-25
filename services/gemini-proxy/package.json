@@ -1,0 +1,14 @@
+{
+  "name": "@ghana-apps/gemini-proxy",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/server.js",
+    "dev": "node --watch dist/server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

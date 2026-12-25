@@ -1,13 +1,5 @@
-import { formatGHS } from '@ghana-apps/core';
+import { formatGHS, isGeminiProxyConfigured, requestGeminiProxy } from '@ghana-apps/core';
 
-/**
- * Optional respectful Ghanaian appreciation & gentle reminder wording interface.
- *
- * SECURITY & FREE-PLAN RULES (Prompt 6):
- * - Off by default (`VITE_ENABLE_AI=false`).
- * - Never embeds a Gemini API key in frontend code.
- * - Never computes financial totals — accepts already-calculated integer pesewas from deterministic code.
- */
 export interface EventWordingAssistant {
   readonly providerLabel: string;
   draftAppreciationMessage(params: {
@@ -46,8 +38,10 @@ class DeterministicGhanaEventWordingProvider implements EventWordingAssistant {
   }
 }
 
-class LabelledMockGeminiWordingProvider implements EventWordingAssistant {
-  readonly providerLabel = 'Mock Gemini Wording Preview (Spark Safe — No Frontend API Key)';
+class CloudRunOrMockEventWordingProvider implements EventWordingAssistant {
+  readonly providerLabel = isGeminiProxyConfigured()
+    ? 'Cloud Run Gemini Wording Assistant (Deterministic Totals Only)'
+    : 'Mock Gemini Wording Preview (Set VITE_GEMINI_PROXY_URL for Cloud Run)';
 
   async draftAppreciationMessage(params: {
     contributorName: string;
@@ -55,6 +49,13 @@ class LabelledMockGeminiWordingProvider implements EventWordingAssistant {
     formattedAmount: string;
     receiptNumber: string;
   }): Promise<string> {
+    const proxyRes = await requestGeminiProxy({
+      appId: '20-event-contribute',
+      task: 'draft_appreciation',
+      prompt: 'Draft a respectful Ghanaian family event thank-you note quoting exact amount and receipt.',
+      groundedData: params,
+    });
+    if (proxyRes) return proxyRes.text;
     return `[Mock AI Wording Preview] Dear ${params.contributorName}, yɛda ase paa! The committee for ${params.eventTitle} warmly confirms your generous contribution of ${params.formattedAmount} under Receipt ${params.receiptNumber}. Safe travels and blessings.`;
   }
 
@@ -64,6 +65,13 @@ class LabelledMockGeminiWordingProvider implements EventWordingAssistant {
     formattedOutstanding: string;
     eventDate: string;
   }): Promise<string> {
+    const proxyRes = await requestGeminiProxy({
+      appId: '20-event-contribute',
+      task: 'draft_pledge_reminder',
+      prompt: 'Draft a gentle, culturally respectful Ghanaian committee pledge reminder quoting exact balance.',
+      groundedData: params,
+    });
+    if (proxyRes) return proxyRes.text;
     return `[Mock AI Wording Preview] Dear ${params.contributorName}, peaceful greetings from the ${params.eventTitle} committee. Ahead of ${params.eventDate}, we respectfully note your remaining pledge/levy balance of ${params.formattedOutstanding}. Kindly reach the Treasurer at your convenience. Medaase.`;
   }
 }
@@ -71,7 +79,7 @@ class LabelledMockGeminiWordingProvider implements EventWordingAssistant {
 export function getEventWordingAssistant(settingEnabled: boolean): EventWordingAssistant {
   const envEnabled = import.meta.env.VITE_ENABLE_AI === 'true';
   if (envEnabled && settingEnabled) {
-    return new LabelledMockGeminiWordingProvider();
+    return new CloudRunOrMockEventWordingProvider();
   }
   return new DeterministicGhanaEventWordingProvider();
 }

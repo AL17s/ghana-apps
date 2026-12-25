@@ -13,6 +13,8 @@ export default defineConfig({
       'packages/**/*.test.ts',
       'apps/**/src/**/*.test.ts',
       'apps/**/tests/*.unit.test.ts',
+      'services/**/tests/*.unit.test.ts',
+      'functions/tests/*.unit.test.ts',
     ],
   },
 });

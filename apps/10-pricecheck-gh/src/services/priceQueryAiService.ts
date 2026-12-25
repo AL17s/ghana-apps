@@ -1,4 +1,4 @@
-import { formatGHS } from '@ghana-apps/core';
+import { formatGHS, isGeminiProxyConfigured, requestGeminiProxy } from '@ghana-apps/core';
 import { ProductVariant, VariantPriceSummary } from '../types';
 
 export interface PriceQueryAiService {
@@ -12,11 +12,6 @@ export interface PriceQueryAiService {
 
 const aiEnabled = import.meta.env.VITE_ENABLE_AI === 'true';
 
-/**
- * Spark-Safe Grounded Price Query Assistant:
- * AI is OFF by default (`VITE_ENABLE_AI=false`). Never invents a price;
- * always quotes exact calculated median, sample size, date range, and freshness.
- */
 export const priceQueryAiService: PriceQueryAiService = {
   isAiEnabled: aiEnabled,
   async answerPriceQuestion(question, variants, summaries) {
@@ -40,8 +35,26 @@ export const priceQueryAiService: PriceQueryAiService = {
       return `No recorded price submissions yet for ${matched.productName} (${matched.variantLabel}).`;
     }
 
+    if (aiEnabled && isGeminiProxyConfigured()) {
+      const proxyRes = await requestGeminiProxy({
+        appId: '10-pricecheck-gh',
+        task: 'answer_price_question',
+        prompt: question,
+        groundedData: {
+          product: `${matched.productName} (${matched.variantLabel})`,
+          medianGHS: formatGHS(summary.medianPesewas),
+          lowGHS: formatGHS(summary.lowestPesewas!),
+          highGHS: formatGHS(summary.highestPesewas!),
+          sampleSize: summary.cleanSampleSize,
+          dateRange: `${summary.earliestDate} to ${summary.latestDate}`,
+          freshness: summary.freshness,
+        },
+      });
+      if (proxyRes) return proxyRes.text;
+    }
+
     const modeTag = aiEnabled
-      ? '[Mock Grounded Assistant Preview — Server-Held Gemini Key Required for Production]'
+      ? '[Mock Grounded Assistant Preview — Set VITE_GEMINI_PROXY_URL for Live Cloud Run Gemini]'
       : '[Deterministic Grounded Lookup]';
 
     return `${modeTag} ${matched.productName} (${matched.variantLabel}): Median ${formatGHS(
@@ -51,5 +64,5 @@ export const priceQueryAiService: PriceQueryAiService = {
     )}) from n=${summary.cleanSampleSize} clean observation(s), observed ${
       summary.earliestDate
     } to ${summary.latestDate} (Freshness: ${summary.freshness.toUpperCase()}).`;
-  }
+  },
 };

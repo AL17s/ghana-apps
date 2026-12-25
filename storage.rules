@@ -1,0 +1,64 @@
+rules_version = '2';
+
+// Ghana Apps Suite — Production Firebase Storage Security Rules (v2 Blaze Upgrade)
+// Enforces Ghana Data Protection Act, 2012 (Act 843) isolation, strict MIME allowlists,
+// and file size caps across all apps that support file uploads.
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAllowedImageOrPdf() {
+      return request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType.matches('^(image/(jpeg|png|webp)|application/pdf)$');
+    }
+
+    function isAllowedPrivateCv() {
+      return request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 10 * 1024 * 1024
+        && request.resource.contentType.matches('^(application/pdf|image/(jpeg|png|webp))$');
+    }
+
+    // #09 JobBridge Ghana — Strictly private candidate CV documents (never shared publicly or with admins)
+    match /private-cv/{uid}/{fileName} {
+      allow read, delete: if isSignedIn() && request.auth.uid == uid;
+      allow create, update: if isSignedIn() && request.auth.uid == uid && isAllowedPrivateCv();
+    }
+
+    // #01 MarketMate, #04 RentRight, #14 SchoolLink, #15 CreditBook, #20 EventContribute — Receipts & tenancy uploads
+    match /receipts/{ownerUid}/{fileName} {
+      allow read, delete: if isSignedIn() && request.auth.uid == ownerUid;
+      allow create, update: if isSignedIn() && request.auth.uid == ownerUid && isAllowedImageOrPdf();
+    }
+
+    // #18 FloodWatch Ghana — Community hazard photos (uploader owns write; public read for active alerts)
+    match /flood-photos/{uid}/{fileName} {
+      allow read: if true;
+      allow create, update: if isSignedIn() && request.auth.uid == uid && isAllowedImageOrPdf();
+      allow delete: if isSignedIn() && request.auth.uid == uid;
+    }
+
+    // #07 FixMyArea Ghana & #11 ArtisanGH — Civic reports & tradesperson work samples
+    match /civic-photos/{uid}/{fileName} {
+      allow read: if true;
+      allow create, update: if isSignedIn() && request.auth.uid == uid && isAllowedImageOrPdf();
+      allow delete: if isSignedIn() && request.auth.uid == uid;
+    }
+
+    match /artisan-portfolio/{uid}/{fileName} {
+      allow read: if true;
+      allow create, update: if isSignedIn() && request.auth.uid == uid && isAllowedImageOrPdf();
+      allow delete: if isSignedIn() && request.auth.uid == uid;
+    }
+
+    // Default deny catch-all
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,4 +1,4 @@
-import { formatGHS } from '@ghana-apps/core';
+import { formatGHS, isGeminiProxyConfigured, requestGeminiProxy } from '@ghana-apps/core';
 import type {
   CustomerCreditSummary,
   MerchantPeriodReport,
@@ -115,5 +115,37 @@ export function askGebBusinessAssistant(params: {
     questionLabel: 'Which items are low in stock?',
     answer: `${lowItems.length} variant(s) need restocking: ${lowText}.`,
     disclaimer,
+  };
+}
+
+export async function askGebBusinessAssistantWithProxy(
+  params: Parameters<typeof askGebBusinessAssistant>[0],
+): Promise<GebAssistantResponse & { viaProxy?: boolean }> {
+  const fallback = askGebBusinessAssistant(params);
+  if (!isGeminiProxyConfigured()) {
+    return fallback;
+  }
+
+  const response = await requestGeminiProxy({
+    appId: '01-marketmate-gh',
+    task: 'business-assistant',
+    prompt:
+      'Rephrase this computed Ghana merchant report summary concisely without altering any inventory counts or GHS amounts.',
+    groundedData: {
+      topic: params.topic,
+      questionLabel: fallback.questionLabel,
+      deterministicAnswer: fallback.answer,
+    },
+  });
+
+  if (!response) {
+    return fallback;
+  }
+
+  return {
+    ...fallback,
+    answer: response.text,
+    disclaimer: response.disclaimer,
+    viaProxy: true,
   };
 }

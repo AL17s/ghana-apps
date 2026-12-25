@@ -1,3 +1,4 @@
+import { isGeminiProxyConfigured, requestGeminiProxy } from '@ghana-apps/core';
 import type { MedicineAliasRecord, MedicineRecord } from '../types';
 
 export interface SafeSpellingMatch {
@@ -93,4 +94,58 @@ export function matchVerifiedMedicines(
   }
 
   return results;
+}
+
+export async function matchVerifiedMedicinesWithProxy(
+  ...args: Parameters<typeof matchVerifiedMedicines>
+): Promise<{ matches: SafeSpellingMatch[]; aiNote?: string; viaProxy: boolean }> {
+  const matches = matchVerifiedMedicines(...args);
+  if (matches.length > 0 || !isSpellingAiEnabled() || !isGeminiProxyConfigured()) {
+    return { matches, viaProxy: false };
+  }
+
+  const [query, medicines] = args;
+  const verifiedCatalog = medicines
+    .filter((m) => m.isVerified && m.status === 'ACTIVE')
+    .slice(0, 25)
+    .map((m) => ({
+      id: m.id,
+      genericName: m.genericName,
+      strengthForm: m.strengthForm,
+    }));
+
+  const response = await requestGeminiProxy({
+    appId: '06-medfind-ghana',
+    task: 'spellcheck-verified-medicine',
+    prompt:
+      'Identify the closest spelling match strictly from the verified medicine catalog without recommending dosages or substitutes.',
+    groundedData: {
+      query,
+      verifiedCatalog,
+    },
+  });
+
+  if (!response) {
+    return { matches, viaProxy: false };
+  }
+
+  const normalizedReply = normalizeTerm(response.text);
+  const proxyMatches: SafeSpellingMatch[] = medicines
+    .filter(
+      (m) =>
+        m.isVerified &&
+        m.status === 'ACTIVE' &&
+        normalizedReply.includes(normalizeTerm(m.genericName)),
+    )
+    .slice(0, 3)
+    .map((medicine) => ({
+      medicine,
+      matchedVia: 'SPELLING_VARIATION',
+    }));
+
+  return {
+    matches: proxyMatches,
+    aiNote: response.text,
+    viaProxy: true,
+  };
 }
