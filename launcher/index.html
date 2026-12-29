@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Ghana Apps Desktop</title>
+    <meta
+      name="description"
+      content="Try all 20 mobile-first Ghana Progressive Web Apps live in an interactive web desktop before installing them to your home screen."
+    />
+    <meta name="theme-color" content="#070a0f" />
+    <link rel="stylesheet" href="desktop.css" />
+    <!--GHANA_APPS_DATA-->
+    <script defer src="desktop.js"></script>
+  </head>
+  <body>
+    <!-- Fixed Glass Menu Bar -->
+    <header id="menubar" role="banner">
+      <button type="button" class="brand" data-scroll="#hero" aria-label="Ghana Apps Home">
+        <span class="black-star" aria-hidden="true">★</span>
+        <span class="brand-text">Ghana Apps</span>
+      </button>
+
+      <nav class="menu-nav" aria-label="Primary">
+        <button type="button" data-scroll="#hero">Welcome</button>
+        <button type="button" data-scroll="#desktop">Desktop</button>
+        <button type="button" data-scroll="#gallery">Gallery</button>
+      </nav>
+
+      <div class="menu-actions">
+        <button type="button" id="search-btn" class="search-trigger" aria-label="Search apps">
+          <span aria-hidden="true">⌕</span>
+          <span>Search</span>
+          <kbd>⌘K</kbd>
+        </button>
+        <span id="clock" class="clock" aria-label="Current time in Accra">--:--</span>
+      </div>
+    </header>
+
+    <main>
+      <!-- Hero Section (Visor-style phone occlusion over AKWAABA typography) -->
+      <section id="hero" aria-label="Featured app showcase">
+        <div class="hero-kente-bg" aria-hidden="true"></div>
+        <div class="hero-vignette" aria-hidden="true"></div>
+
+        <h1 id="hero-title" aria-label="Akwaaba">AKWAABA</h1>
+
+        <div id="hero-phone" class="device-shell hero-phone" aria-label="Featured app live preview">
+          <div class="phone-notch" aria-hidden="true"></div>
+          <iframe
+            id="hero-iframe"
+            title="Featured Ghana app preview"
+            allow="geolocation; clipboard-write"
+          ></iframe>
+        </div>
+
+        <!-- Interactive Hotspot + SVG Connector + Glass Info Card -->
+        <div id="hero-hotspot" class="hero-hotspot">
+          <button
+            type="button"
+            id="hotspot-dot"
+            class="hotspot-dot"
+            aria-expanded="false"
+            aria-controls="hero-card"
+            aria-label="Toggle featured app details"
+          >
+            <span class="hotspot-ping" aria-hidden="true"></span>
+            <span class="hotspot-core" aria-hidden="true"></span>
+          </button>
+
+          <svg class="hotspot-line" viewBox="0 0 120 72" aria-hidden="true">
+            <path d="M 4 56 L 38 16 L 112 16" fill="none" stroke="rgba(255,255,255,0.9)" stroke-width="1.5" stroke-dasharray="4 4" />
+            <circle cx="112" cy="16" r="3" fill="#FCD116" />
+          </svg>
+
+          <aside id="hero-card" class="glass-card hero-card" aria-live="polite">
+            <div class="hero-card-top">
+              <span id="hero-badge" class="badge">01</span>
+              <span id="hero-category" class="hero-cat">Money &amp; Business</span>
+            </div>
+            <h2 id="hero-app-name">MarketMate GH</h2>
+            <p id="hero-app-desc">Loading featured app details…</p>
+            <div class="hero-card-actions">
+              <button type="button" id="hero-open-btn" class="btn btn-gold">Open in window</button>
+              <button type="button" id="hero-install-btn" class="btn btn-ghost">Install guide</button>
+            </div>
+          </aside>
+        </div>
+
+        <button type="button" class="hero-explore" data-scroll="#desktop">
+          Explore the desktop <span aria-hidden="true">↓</span>
+        </button>
+
+        <div class="hero-controls" aria-label="Featured app controls">
+          <button type="button" id="hero-pause" class="control-btn" aria-pressed="false" title="Pause rotation">
+            Pause
+          </button>
+          <button type="button" id="hero-next" class="control-btn" title="Show next featured app">
+            Next ›
+          </button>
+        </div>
+      </section>
+
+      <!-- 3 Angled Floating Cards (Visor-style clip-path polygons) -->
+      <section id="cards" aria-label="Suite highlights">
+        <div class="cards-pill-wrap">
+          <button type="button" class="pill-cta" data-scroll="#desktop">Try all 20 free</button>
+        </div>
+
+        <div class="cards-row">
+          <article class="promo-card polygon-left-card">
+            <div class="promo-icon" aria-hidden="true">GH</div>
+            <h3>20 apps built for Ghana</h3>
+            <p>Commerce, trotro transit, rent, health, civic reporting, farming, schools, susu, and more.</p>
+            <button type="button" class="card-link" data-modal="whats-inside">What's inside →</button>
+          </article>
+
+          <article class="promo-card polygon-center-card">
+            <div class="promo-icon gold" aria-hidden="true">▣</div>
+            <h3>Try before you install</h3>
+            <p>Live previews run right in the browser; open any app in a window, switch phone/tablet/desktop view, then install to your home screen later.</p>
+          </article>
+
+          <article class="promo-card polygon-right-card">
+            <div class="promo-icon green" aria-hidden="true">₵</div>
+            <h3>Free · Works offline · Pesewa-accurate GHS</h3>
+            <p>Spark free tier, offline-ready PWAs, integer-pesewa ledgers, and Ghana Data Protection Act 843 boundaries.</p>
+            <button type="button" class="card-link" data-modal="privacy">Privacy (Act 843) →</button>
+          </article>
+        </div>
+      </section>
+
+      <!-- Interactive Web Desktop -->
+      <section id="desktop" aria-label="Ghana Apps interactive web desktop">
+        <div class="desktop-header">
+          <div>
+            <h2>Web Desktop</h2>
+            <p class="desktop-sub">Click any icon to launch a live app window. Drag by its title bar, resize views, or press <kbd>⌘K</kbd> / <kbd>Ctrl+K</kbd>.</p>
+          </div>
+          <div id="chips" class="chips" role="tablist" aria-label="Filter apps by category"></div>
+        </div>
+
+        <div id="icons" class="icon-grid" aria-label="Application icons"></div>
+        <div id="windows" class="window-layer" aria-label="Open app windows"></div>
+        <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+        <nav id="dock" class="dock" aria-label="App dock"></nav>
+      </section>
+
+      <!-- Live Scaled Gallery -->
+      <section id="gallery" aria-label="All 20 apps live gallery">
+        <div class="gallery-header">
+          <h2>See all 20 at once</h2>
+          <p>Scaled live previews load lazily as you scroll (up to 4 at a time to keep your browser fast).</p>
+        </div>
+        <div id="gallery-grid" class="gallery-grid"></div>
+      </section>
+    </main>
+
+    <!-- Glass Modal Root -->
+    <div id="modal" class="overlay" hidden role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <div class="overlay-backdrop" data-close-modal></div>
+      <div class="modal-dialog glass-card">
+        <button type="button" class="modal-close" data-close-modal aria-label="Close modal">×</button>
+        <div id="modal-body"></div>
+      </div>
+    </div>
+
+    <!-- Command Palette Root -->
+    <div id="palette" class="overlay" hidden role="dialog" aria-modal="true" aria-label="Search Ghana Apps">
+      <div class="overlay-backdrop" data-close-palette></div>
+      <div class="palette-dialog glass-card">
+        <div class="palette-input-wrap">
+          <span aria-hidden="true">⌕</span>
+          <input id="palette-input" type="search" placeholder="Search 20 apps by name, category, or feature…" autocomplete="off" />
+          <kbd>Esc</kbd>
+        </div>
+        <div id="palette-list" class="palette-list" role="listbox"></div>
+      </div>
+    </div>
+
+    <noscript>
+      <nav aria-label="All apps" style="max-width:720px;margin:80px auto;padding:24px;background:#111;color:#fff;border-radius:12px;">
+        <h2>Ghana Apps (JavaScript disabled)</h2>
+        <p>Enable JavaScript for the interactive web desktop, or open any app directly:</p>
+        <!--GHANA_APPS_LINKS-->
+      </nav>
+    </noscript>
+  </body>
+</html>
