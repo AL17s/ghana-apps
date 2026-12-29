@@ -1,0 +1,2376 @@
+rules_version = '2';
+// Unified Production Prototype Security Rules — Ghana Apps Suite
+// Shared `(default)` Spark Firestore Database: ghana-apps-suite-gh
+// Covers all 20 Apps (136 unique top-level collections, 25 shared)
+//
+// Core Security Invariants:
+//   1. Default Deny at root (`match /{document=**} { allow read, write: if false; }`).
+//   2. Validator Function Pattern on BOTH `create` and `update` (prevents Update Bypass).
+//   3. Zero client self-escalation on `users/{uid}`: `role`, `platformRole`, `status`,
+//      `isAdmin`, `isModerator`, `isVerified`, `employerVerified`, `pharmacyVerified`,
+//      `assignedInstitutionId`, `assemblyCode`, and `schoolId` are locked for non-admins.
+//   4. Ghana Data Protection Act, 2012 (Act 843) private isolation (Zero-Admin-Access
+//      where specified): `cv_records`, `students`, `results`, `addresses`, `landmarks`,
+//      `delivery_notes`, `share_tokens`, `incomes`, `customer_credit`, `farm_records`,
+//      `saved_*`, `favourites`, `alerts` (MedFind), `recurring_items`, and personal
+//      `expenses`/`budgets`/`savings_goals`/`bills`/`settings` (SikaSense / DeliveryAddress).
+//   5. Append-only immutable audit trails: `audit_logs`, `moderation_actions`,
+//      `verification_records`, `verification_logs`, `moderation_logs`, plus financial
+//      ledgers (`sales`, `sale_items`, `inventory_transactions`, `customer_credit`,
+//      `credit_payments`, `credit_transactions`, `payments`, `contributions`, `pledges`,
+//      `payouts`, `availability_updates`, `market_prices`, `reminders`, `reports` [20]).
+//   6. All monetary amounts strictly bounded integer pesewas (`is int`, 1 GHS = 100 pesewas).
+//   7. Verified gates preserved: GovGuide `services` publication gate, JobBridge verified
+//      employer gate, MedFind active pharmacy membership gate, QueueGH official update
+//      operator gate, PriceCheck verified merchant provenance, UtilityWatch/FloodWatch
+//      authority verification workflow.
+//
+// Assumed Data Model (Summary by Shared Collection — Per-App Fields Validated Below):
+//   - users/{uid}: uid, email, fullName/displayName, role, platformRole, status, city,
+//     location, homeCorridor, schoolId, householdId, activeBusinessId, activeGroupId,
+//     activeEventId, onboardingCompleted, assignedInstitutionId, assemblyCode,
+//     homeLocationId, isAdmin/isModerator/isVerified/employerVerified/pharmacyVerified
+//     (privileged flags locked), createdAt, updatedAt.
+//   - Shared tenant collections discriminated strictly by ownership/scope key
+//     (`businessId`, `groupId`, `eventId`, `householdId`, `schoolId`, `uid`, `pharmacyId`,
+//     `institutionId`, `providerId`, `roadId`, `productId`, `medicineId`, `severity`,
+//     `officialStatus`, `isSystem`, `defaultAgencyId`, `targetType`, `professionalId`,
+//     `employerId`). Zero fallback to broad `isSignedIn()`.
+//   - Public catalogs: public read where per-app rule allows public read, authenticated
+//     read where per-app rule requires auth (TrotroLive & SikaSense system categories);
+//     ALL writes restricted to admin/moderator/staff only.
+//
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Section 1: Core Auth, Role, Tenant & Validation Helpers
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isDocOwner() {
+      return isSignedIn() && resource != null && resource.data.uid == request.auth.uid;
+    }
+
+    function isDocOwnerField() {
+      return isSignedIn() && resource != null && resource.data.ownerUid == request.auth.uid;
+    }
+
+    function userDocPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+
+    function uData() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data; }
+    function uOk() { return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid)) && uData().get('status', 'active') == 'active'; }
+
+    function isNotSuspended() {
+      return isSignedIn() && (!exists(userDocPath(request.auth.uid)) || uData().get('status', 'active') != 'suspended');
+    }
+
+    function hasTokenRole(roles) { return isSignedIn() && request.auth.token.get('role', '') in roles; }
+    function hasUserDocRole(roles) { return uOk() && uData().get('role', '') in roles; }
+    function hasRoles(rs) {
+      let u = /databases/$(database)/documents/users/$(request.auth.uid);
+      return request.auth != null && (
+      request.auth.token.get('admin', false) == true ||
+      request.auth.token.get('platformRole', '') == 'admin' ||
+      request.auth.token.get('role', '') in rs ||
+      (exists(u) && get(u).data.get('status', 'active') == 'active' &&
+      (get(u).data.get('platformRole', '') == 'admin' || get(u).data.get('role', '') in rs))
+    );
+  }
+  function isAdmin() { return hasRoles(['admin','administrator','platform_admin']); }
+  function isStaff() { return hasRoles(['admin','administrator','platform_admin','moderator','community_moderator']); }
+
+  // App-specific scoped staff helpers
+  function isTrotroModOrAdmin() {
+    return isAdmin() || (
+    isSignedIn() &&
+    exists(/databases/$(database)/documents/moderators/$(request.auth.uid)) &&
+    get(/databases/$(database)/documents/moderators/$(request.auth.uid)).data.active == true
+  );
+}
+
+function isFixMyAreaOfficial() { return hasRoles(['admin', 'administrator', 'platform_admin', 'moderator', 'community_moderator', 'municipal_officer']); }
+
+function isGovReviewerOrAdmin() { return hasRoles(['admin', 'administrator', 'platform_admin', 'content_reviewer']); }
+
+function isGovStaff() { return hasRoles(['admin', 'administrator', 'platform_admin', 'content_reviewer', 'editor']); }
+
+function isQueueOperator(institutionId) {
+  return isSignedIn() && isStr(institutionId, 1, 128) && (
+  (request.auth.token.get('role', '') == 'institution_operator' &&
+  request.auth.token.get('assignedInstitutionId', '') == institutionId) ||
+  (uOk() &&
+  uData().get('role', '') == 'institution_operator' &&
+  uData().get('assignedInstitutionId', '') == institutionId)
+);
+}
+
+function isPharmacyOperator(pharmacyId) {
+  let memPath = /databases/$(database)/documents/pharmacy_users/$(request.auth.uid + '_' + pharmacyId);
+  return isSignedIn() && isStr(pharmacyId, 1, 128) && (
+  isStaff() || (
+  (hasTokenRole(['pharmacy_operator']) || hasUserDocRole(['pharmacy_operator'])) &&
+  exists(memPath) && get(memPath).data.isActive == true &&
+  get(memPath).data.get('uid', request.auth.uid) == request.auth.uid &&
+  get(memPath).data.get('pharmacyId', pharmacyId) == pharmacyId
+)
+);
+}
+
+function isProviderUser() {
+  return hasTokenRole(['provider']) || hasUserDocRole(['provider']);
+}
+
+function isVerifiedAuthority() {
+  return hasTokenRole(['verified_authority']) || hasUserDocRole(['verified_authority']);
+}
+
+function isProUser() {
+  return uOk() && uData().get('role', '') == 'professional';
+}
+
+function isCustomerUser() {
+  return uOk() && uData().get('role', '') == 'customer';
+}
+
+function isFarmerUser() {
+  return uOk() && uData().get('role', '') == 'farmer';
+}
+
+function isBuyerUser() {
+  return uOk() && uData().get('role', '') == 'buyer';
+}
+
+// ---------- Multi-Tenant Membership Helpers ----------
+
+// Businesses (Apps 01 MarketMate, 15 CreditBook)
+function bizMemPath(businessId) {
+  return /databases/$(database)/documents/business_members/$(businessId + '_' + request.auth.uid);
+}
+
+function isBusinessMember(businessId) {
+  return isSignedIn() && isStr(businessId, 1, 128) &&
+  exists(bizMemPath(businessId)) && get(bizMemPath(businessId)).data.active == true;
+}
+
+function isBusinessOwner(businessId) {
+  return isBusinessMember(businessId) && get(bizMemPath(businessId)).data.role == 'owner';
+}
+
+function isBusinessOwnerOrManager(businessId) {
+  return isBusinessMember(businessId) && get(bizMemPath(businessId)).data.role in ['owner', 'manager'];
+}
+
+function isInitialBizOwnerBootstrap(businessId) {
+  let bPath = /databases/$(database)/documents/businesses/$(businessId);
+  let mPath = bizMemPath(businessId);
+  return isSignedIn() && isStr(businessId, 1, 128) &&
+  existsAfter(bPath) && getAfter(bPath).data.ownerUid == request.auth.uid &&
+  existsAfter(mPath) && getAfter(mPath).data.role == 'owner' &&
+  getAfter(mPath).data.active == true;
+}
+
+// Susu Groups (App 16)
+function grpMemPath(groupId) {
+  return /databases/$(database)/documents/group_members/$(groupId + '_' + request.auth.uid);
+}
+
+function isGroupMember(groupId) {
+  return isSignedIn() && isStr(groupId, 1, 128) &&
+  exists(grpMemPath(groupId)) && get(grpMemPath(groupId)).data.active == true &&
+  get(grpMemPath(groupId)).data.groupId == groupId &&
+  get(grpMemPath(groupId)).data.uid == request.auth.uid;
+}
+
+function isGroupOwner(groupId) {
+  return isGroupMember(groupId) && get(grpMemPath(groupId)).data.role == 'owner';
+}
+
+function isGroupOfficer(groupId) {
+  return isGroupMember(groupId) && get(grpMemPath(groupId)).data.role in ['owner', 'treasurer'];
+}
+
+function isInitialGrpOwnerBootstrap(groupId) {
+  let gPath = /databases/$(database)/documents/groups/$(groupId);
+  let mPath = grpMemPath(groupId);
+  return isSignedIn() && isStr(groupId, 1, 128) && !exists(mPath) &&
+  existsAfter(gPath) && getAfter(gPath).data.ownerUid == request.auth.uid &&
+  existsAfter(mPath) && getAfter(mPath).data.groupId == groupId &&
+  getAfter(mPath).data.uid == request.auth.uid &&
+  getAfter(mPath).data.role == 'owner' && getAfter(mPath).data.active == true;
+}
+
+// Events (App 20)
+function evtMemPath(eventId) {
+  return /databases/$(database)/documents/event_members/$(eventId + '_' + request.auth.uid);
+}
+
+function isEventMember(eventId) {
+  return isSignedIn() && isStr(eventId, 1, 128) &&
+  exists(evtMemPath(eventId)) && get(evtMemPath(eventId)).data.active == true &&
+  get(evtMemPath(eventId)).data.eventId == eventId &&
+  get(evtMemPath(eventId)).data.uid == request.auth.uid;
+}
+
+function isEventOwner(eventId) {
+  return isEventMember(eventId) && get(evtMemPath(eventId)).data.role == 'owner';
+}
+
+function isFinanceOfficer(eventId) {
+  return isEventMember(eventId) && get(evtMemPath(eventId)).data.role in ['owner', 'treasurer'];
+}
+
+function isCommitteeOfficer(eventId) {
+  return isEventMember(eventId) &&
+  get(evtMemPath(eventId)).data.role in ['owner', 'treasurer', 'organiser'];
+}
+
+function isInitialEvtOwnerBootstrap(eventId) {
+  let ePath = /databases/$(database)/documents/events/$(eventId);
+  let mPath = evtMemPath(eventId);
+  return isSignedIn() && isStr(eventId, 1, 128) && !exists(mPath) &&
+  existsAfter(ePath) && getAfter(ePath).data.ownerUid == request.auth.uid &&
+  existsAfter(mPath) && getAfter(mPath).data.eventId == eventId &&
+  getAfter(mPath).data.uid == request.auth.uid &&
+  getAfter(mPath).data.role == 'owner' && getAfter(mPath).data.active == true;
+}
+
+// Households (App 17 ChopMoney)
+function hhMemPath(householdId) {
+  return /databases/$(database)/documents/household_members/$(householdId + '_' + request.auth.uid);
+}
+
+function hhPath(householdId) {
+  return /databases/$(database)/documents/households/$(householdId);
+}
+
+function isHouseholdMember(householdId) {
+  return isSignedIn() && isStr(householdId, 1, 128) &&
+  exists(hhMemPath(householdId)) && get(hhMemPath(householdId)).data.active == true;
+}
+
+function isHouseholdOwner(householdId) {
+  return isSignedIn() && isStr(householdId, 1, 128) &&
+  exists(hhPath(householdId)) && get(hhPath(householdId)).data.ownerUid == request.auth.uid;
+}
+
+function isActiveHouseholdOwner(householdId) {
+  return isHouseholdMember(householdId) && isHouseholdOwner(householdId);
+}
+
+function canViewBills(householdId) {
+  return isHouseholdMember(householdId) && (
+  get(hhMemPath(householdId)).data.memberRole == 'owner' ||
+  get(hhMemPath(householdId)).data.canViewBills == true
+);
+}
+
+function canViewIncomeAndSavings(householdId) {
+  return isHouseholdMember(householdId) && (
+  get(hhMemPath(householdId)).data.memberRole == 'owner' ||
+  get(hhMemPath(householdId)).data.canViewIncomeAndSavings == true
+);
+}
+
+function canAddHouseholdExpense(householdId) {
+  return isHouseholdMember(householdId) && get(hhMemPath(householdId)).data.canAddExpense == true;
+}
+
+// Schools (App 14 SchoolLink GH — 3-tier Act 843 Child Isolation)
+function schMemPath(schoolId) {
+  return /databases/$(database)/documents/school_members/$(schoolId + '_' + request.auth.uid);
+}
+
+function isSchoolMember(schoolId) {
+  return isSignedIn() && isStr(schoolId, 1, 80) && (
+  (exists(schMemPath(schoolId)) && get(schMemPath(schoolId)).data.active == true) ||
+  (!exists(schMemPath(schoolId)) && exists(userDocPath(request.auth.uid)) && uData().get('schoolId', '') == schoolId)
+);
+}
+
+function hasSchoolRole(schoolId, allowedRoles) {
+  return isSignedIn() && isStr(schoolId, 1, 80) && (
+  (exists(schMemPath(schoolId)) &&
+  get(schMemPath(schoolId)).data.active == true &&
+  get(schMemPath(schoolId)).data.role in allowedRoles) ||
+  (!exists(schMemPath(schoolId)) && exists(userDocPath(request.auth.uid)) &&
+  uData().get('schoolId', '') == schoolId &&
+  uData().get('role', '') in allowedRoles)
+);
+}
+
+function isSchoolAdmin(schoolId) {
+  return (isSignedIn() &&
+  request.auth.token.get('role', '') == 'school_admin' &&
+  request.auth.token.get('schoolId', '') == schoolId) ||
+  hasSchoolRole(schoolId, ['school_admin']);
+}
+
+function isSchoolTeacher(schoolId) {
+  return hasSchoolRole(schoolId, ['teacher']);
+}
+
+function isAssignedTeacher(schoolId, classId) {
+  let cmPath = /databases/$(database)/documents/class_memberships/$(classId + '_' + request.auth.uid);
+  let cPath = /databases/$(database)/documents/classes/$(classId);
+  return isSchoolTeacher(schoolId) && isStr(classId, 1, 80) && (
+  (exists(cmPath) && get(cmPath).data.schoolId == schoolId &&
+  get(cmPath).data.memberRole == 'teacher') ||
+  (exists(cPath) && get(cPath).data.schoolId == schoolId &&
+  get(cPath).data.teacherUid == request.auth.uid)
+);
+}
+
+function isLinkedParent(schoolId, studentId) {
+  return hasSchoolRole(schoolId, ['parent']) && isStr(studentId, 1, 80) &&
+  exists(/databases/$(database)/documents/parent_student_links/$(schoolId + '_' + request.auth.uid + '_' + studentId));
+}
+
+function isOwningStudent(schoolId, studentId) {
+  let stPath = /databases/$(database)/documents/students/$(studentId);
+  return hasSchoolRole(schoolId, ['student']) && isStr(studentId, 1, 80) &&
+  exists(stPath) && get(stPath).data.schoolId == schoolId &&
+  get(stPath).data.get('userUid', '') == request.auth.uid;
+}
+
+// RentRight Tri-Party Privacy (App 04)
+function isTenancyParty(data) {
+  return isSignedIn() && (
+  request.auth.uid == data.landlordUid ||
+  request.auth.uid == data.tenantUid ||
+  (data.managerUid is string && data.managerUid.size() > 0 && request.auth.uid == data.managerUid)
+);
+}
+
+function matchesParentTenancy(data) {
+  let tPath = /databases/$(database)/documents/tenancies/$(data.tenancyId);
+  return isStr(data.tenancyId, 1, 128) && exists(tPath) &&
+  get(tPath).data.landlordUid == data.landlordUid &&
+  get(tPath).data.tenantUid == data.tenantUid &&
+  get(tPath).data.managerUid == data.managerUid;
+}
+
+// JobBridge / PriceCheck / DeliveryAddress entity ownership helpers
+function isEmployerOwner(employerId) {
+  let ePath = /databases/$(database)/documents/employers/$(employerId);
+  return isSignedIn() && isStr(employerId, 1, 128) && exists(ePath) &&
+  get(ePath).data.ownerUid == request.auth.uid;
+}
+
+function isEmployerVerifiedInDb(employerId) {
+  let ePath = /databases/$(database)/documents/employers/$(employerId);
+  return isStr(employerId, 1, 128) && exists(ePath) &&
+  get(ePath).data.verificationStatus == 'verified';
+}
+
+function isMerchantOwner(merchantId) {
+  let mPath = /databases/$(database)/documents/merchants/$(merchantId);
+  return isSignedIn() && isStr(merchantId, 1, 128) && exists(mPath) &&
+  get(mPath).data.ownerUid == request.auth.uid;
+}
+
+function isShareTokenOwner(token) {
+  let stPath = /databases/$(database)/documents/share_tokens/$(token);
+  return isSignedIn() && isStr(token, 24, 128) && exists(stPath) &&
+  get(stPath).data.ownerUid == request.auth.uid;
+}
+
+// ---------- Schema, Type, Range & Immutability Helpers ----------
+
+function hasReq(data, fields) { return data.keys().hasAll(fields); }
+function hasOnly(data, fields) { return data.keys().hasOnly(fields); }
+function exact(d, f) { return d.keys().hasAll(f) && d.keys().hasOnly(f); }
+function unchanged(fields) { return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields); }
+function onlyChanged(fields) { return request.resource.data.diff(resource.data).affectedKeys().hasOnly(fields); }
+function isStr(v, lo, hi) { return v is string && v.size() >= lo && v.size() <= hi; }
+function optStr(d, f, lo, hi) { return !(f in d) || d[f] == null || isStr(d[f], lo, hi); }
+function optBool(d, f) { return !(f in d) || d[f] is bool; }
+
+function optId(d, docId, hi) { return !('id' in d) || (d.id is string && d.id == docId && d.id.size() >= 1 && d.id.size() <= hi); }
+function posPesewas(v) { return v is int && v > 0 && v <= 100000000000; }
+function nnPesewas(v) { return v is int && v >= 0 && v <= 100000000000; }
+
+function isEmail(email) {
+  return email is string && email.size() >= 3 && email.size() <= 254 &&
+  email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+}
+
+function isYmd(v) {
+  return v is string && v.size() == 10 && v.matches("^\\d{4}-\\d{2}-\\d{2}$");
+}
+
+function isMonthKey(v) {
+  return v is string && v.size() == 7 && v.matches("^\\d{4}-(0[1-9]|1[0-2])$");
+}
+
+function isTime(v) { return v is timestamp || (v is string && v.size() >= 10 && v.size() <= 64); }
+
+function optTime(d, f) {
+  return !(f in d) || d[f] == null || isTime(d[f]);
+}
+
+function isHttpsUrl(url, maxLen) {
+  return url is string && url.size() >= 9 && url.size() <= maxLen &&
+  url.matches("^https://[^\\s]+$");
+}
+
+function isGhanaPostGps(code) {
+  return code is string && code.matches("^[A-Z]{2}-\\d{3,4}-\\d{4}$");
+}
+
+function isCellId(v) {
+  return v is string && v.size() <= 32 && v.matches("^-?[0-9]{1,6}:-?[0-9]{1,6}$");
+}
+
+function isLat(v) { return (v is int || v is float) && v >= -90 && v <= 90; }
+function isLng(v) { return (v is int || v is float) && v >= -180 && v <= 180; }
+
+function isStrList(arr, minItems, maxItems, maxItemLen) {
+  return arr is list && arr.size() >= minItems && arr.size() <= maxItems &&
+  (arr.size() == 0 ||
+  (isStr(arr[0], 0, maxItemLen) && isStr(arr[arr.size() - 1], 0, maxItemLen)));
+}
+
+function isValidSeverity(v) {
+  return v in ['ankle_deep', 'knee_deep', 'waist_deep', 'flash_surge'];
+}
+
+function isValidVerificationTransition(prevStatus, nextStatus) {
+  return prevStatus == nextStatus ||
+  (prevStatus == 'pending' && nextStatus in ['verified', 'rejected']) ||
+  (prevStatus == 'verified' && nextStatus == 'rejected');
+}
+
+function isSafeUidRegex(uid) {
+  return uid.matches("^[A-Za-z0-9_-]{1,128}$");
+}
+// Section 2: Shared & Overlapping Collections (25 Collections)
+// 1. users/{uid} (All 20 Apps — Strict PII & Privilege Lockdown)
+function isUnprivilegedSelfRole(role) {
+  return role in [
+  'user', 'passenger', 'contributor', 'tenant', 'landlord', 'property_manager',
+  'public_user', 'community_reporter', 'resident', 'citizen', 'candidate',
+  'employer', 'merchant', 'customer', 'professional', 'farmer', 'buyer',
+  'parent', 'student', 'household_owner', 'household_member',
+  'individual_user', 'business_user'
+  ];
+}
+
+function isValidUnifiedUser(d, uid) {
+  return hasReq(d, ['uid']) &&
+  hasOnly(d, [
+  'id', 'uid', 'email', 'fullName', 'displayName', 'role', 'platformRole',
+  'status', 'city', 'location', 'homeCorridor', 'schoolId', 'householdId',
+  'activeBusinessId', 'activeGroupId', 'activeEventId', 'onboardingCompleted',
+  'assignedInstitutionId', 'assemblyCode', 'homeLocationId',
+  'isAdmin', 'isModerator', 'isVerified', 'employerVerified', 'pharmacyVerified',
+  'createdAt', 'updatedAt'
+  ]) &&
+  optId(d, uid, 128) &&
+  d.uid == uid && isStr(d.uid, 1, 128) &&
+  (!('email' in d) || (d.email is string && d.email.size() <= 254 && (d.email == '' || isEmail(d.email)))) &&
+  optStr(d, 'fullName', 1, 120) &&
+  optStr(d, 'displayName', 1, 120) &&
+  (!('role' in d) || isStr(d.role, 1, 40)) &&
+  (!('platformRole' in d) || d.platformRole in ['user', 'admin']) &&
+  (!('status' in d) || d.status in ['active', 'suspended']) &&
+  optStr(d, 'city', 0, 120) &&
+  optStr(d, 'location', 0, 160) &&
+  optStr(d, 'homeCorridor', 0, 160) &&
+  optStr(d, 'schoolId', 1, 80) &&
+  optStr(d, 'householdId', 1, 128) &&
+  optStr(d, 'activeBusinessId', 0, 128) &&
+  optStr(d, 'activeGroupId', 0, 128) &&
+  optStr(d, 'activeEventId', 0, 128) &&
+  optBool(d, 'onboardingCompleted') &&
+  optStr(d, 'assignedInstitutionId', 0, 128) &&
+  optStr(d, 'assemblyCode', 0, 32) &&
+  optStr(d, 'homeLocationId', 0, 128) &&
+  optBool(d, 'isAdmin') && optBool(d, 'isModerator') && optBool(d, 'isVerified') &&
+  optBool(d, 'employerVerified') && optBool(d, 'pharmacyVerified') &&
+  optTime(d, 'createdAt') && optTime(d, 'updatedAt');
+}
+
+function noPrivilegedFlagsOnSelfCreate(d) {
+  return (!('role' in d) || isUnprivilegedSelfRole(d.role)) &&
+  (!('platformRole' in d) || d.platformRole == 'user') &&
+  (!('status' in d) || d.status == 'active') &&
+  (!('assignedInstitutionId' in d) || d.assignedInstitutionId == '') &&
+  !d.keys().hasAny(['isAdmin', 'isModerator', 'isVerified', 'employerVerified', 'pharmacyVerified']);
+}
+
+match /users/{uid} {
+  allow read: if isOwner(uid) || isAdmin();
+  allow create, update: if isValidUnifiedUser(request.resource.data, uid) && ((resource == null && ((isOwner(uid) && noPrivilegedFlagsOnSelfCreate(request.resource.data)) || isAdmin())) || (resource != null && unchanged(['id','uid','createdAt']) && ((isOwner(uid) && isNotSuspended() && unchanged(['role','platformRole','status','isAdmin','isModerator','isVerified','employerVerified','pharmacyVerified','assignedInstitutionId','assemblyCode','schoolId'])) || isAdmin())));
+  allow delete: if false;
+}
+// 2. businesses/{businessId} (Apps 01 MarketMate, 15 CreditBook)
+function isValidBusiness(d, businessId) {
+  return d.id == businessId && isStr(d.id, 1, 128) && isStr(d.ownerUid, 1, 128) &&
+  d.status in ['active', 'archived'] && (
+  (exact(d, ['id', 'ownerUid', 'name', 'businessType', 'location', 'phone', 'defaultLowStockThreshold', 'status', 'createdAt', 'updatedAt']) &&
+  isStr(d.phone, 3, 30) && d.defaultLowStockThreshold is int &&
+  d.defaultLowStockThreshold >= 0 && d.defaultLowStockThreshold <= 1000000) ||
+  (hasOnly(d, ['id', 'ownerUid', 'name', 'category', 'location', 'phone', 'defaultDueDays', 'status', 'createdAt', 'updatedAt']) && hasReq(d, ['id', 'ownerUid', 'name', 'defaultDueDays', 'status']) && d.defaultDueDays is int &&
+  d.defaultDueDays >= 1 && d.defaultDueDays <= 365 &&
+  optStr(d, 'phone', 0, 40))
+);
+}
+
+match /businesses/{businessId} {
+  allow read: if isBusinessMember(businessId) ||
+  (isSignedIn() && resource.data.ownerUid == request.auth.uid);
+  allow create, update: if isValidBusiness(request.resource.data, businessId) && ((resource == null && isSignedIn() && request.resource.data.ownerUid == request.auth.uid) || (resource != null && isBusinessOwner(businessId) && unchanged(['id','ownerUid','createdAt'])));
+  allow delete: if false;
+}
+// 3. business_members/{memberId} (Apps 01 MarketMate, 15 CreditBook)
+function isValidBusinessMember(d, memberId) {
+  return hasOnly(d, ['id', 'businessId', 'uid', 'memberName', 'memberEmail', 'role', 'active', 'addedByUid', 'createdAt', 'updatedAt']) && hasReq(d, ['businessId', 'uid', 'role', 'active', 'addedByUid']) && isStr(d.uid, 1, 128) &&
+  memberId == d.businessId + '_' + d.uid &&
+  (!('id' in d) || d.id == memberId) &&
+  (!('memberEmail' in d) || isEmail(d.memberEmail)) &&
+  d.role in ['owner', 'manager', 'staff'] &&
+  d.active is bool;
+}
+
+match /business_members/{memberId} {
+  allow read: if isSignedIn() &&
+  (resource.data.uid == request.auth.uid || isBusinessMember(resource.data.businessId));
+  allow create, update: if isValidBusinessMember(request.resource.data, memberId) && ((resource == null && isSignedIn() && request.resource.data.addedByUid == request.auth.uid && ((request.resource.data.uid == request.auth.uid && request.resource.data.role == 'owner' && request.resource.data.active == true && existsAfter(/databases/$(database)/documents/businesses/$(request.resource.data.businessId)) && getAfter(/databases/$(database)/documents/businesses/$(request.resource.data.businessId)).data.ownerUid == request.auth.uid) || isBusinessOwner(request.resource.data.businessId))) || (resource != null && isBusinessOwner(resource.data.businessId) && unchanged(['id','businessId','uid','createdAt'])));
+  allow delete: if false;
+}
+// 4. products/{productId} (App 01 private business vs App 10 public catalog)
+function isValidProduct01(d, id) {
+  return exact(d, ['id', 'businessId', 'name', 'category', 'status', 'createdByUid', 'createdAt', 'updatedAt']) &&
+  !('stockOnHand' in d) && d.id == id &&
+  d.status in ['active', 'archived'] && isStr(d.createdByUid, 1, 128);
+}
+
+function isValidProduct10(d, id) {
+  return hasOnly(d, ['id', 'name', 'brand', 'category', 'status', 'mergedIntoProductId', 'createdAt', 'updatedAt']) && hasReq(d, ['id', 'name', 'brand', 'category', 'status', 'createdAt', 'updatedAt']) &&
+  d.id == id &&
+  d.category in ['Grains & Staples', 'Cooking Oils & Dairy', 'Protein & Fresh', 'Building Materials', 'Household & LPG'] &&
+  d.status in ['active', 'merged_duplicate', 'archived'] &&
+  (!('mergedIntoProductId' in d) || (d.mergedIntoProductId != id));
+}
+
+match /products/{productId} {
+  allow read: if ('businessId' in resource.data) ? isBusinessMember(resource.data.businessId) : true;
+  allow create, update: if ('businessId' in request.resource.data)
+  ? (isValidProduct01(request.resource.data, productId) && ((resource == null && isBusinessOwnerOrManager(request.resource.data.businessId) && request.resource.data.createdByUid == request.auth.uid) || (resource != null && isBusinessOwnerOrManager(resource.data.businessId) && unchanged(['id', 'businessId', 'createdByUid', 'createdAt']))))
+  : (isStaff() && isValidProduct10(request.resource.data, productId) && (resource == null || (!('businessId' in resource.data) && unchanged(['id', 'createdAt']))));
+  allow delete: if false;
+}
+// 5. product_variants/{variantId} (App 01 private vs App 10 public)
+function isValidVariant01(d, id) {
+  return exact(d, ['id', 'businessId', 'productId', 'sku', 'variantLabel', 'sellingPricePesewas', 'costPricePesewas', 'lowStockThreshold', 'status', 'createdAt', 'updatedAt']) &&
+  !('stockOnHand' in d) && d.id == id &&
+  isStr(d.productId, 1, 128) &&
+  posPesewas(d.sellingPricePesewas) && nnPesewas(d.costPricePesewas) &&
+  d.lowStockThreshold is int && d.lowStockThreshold >= 0 && d.lowStockThreshold <= 1000000 &&
+  d.status in ['active', 'archived'];
+}
+
+function isValidVariant10(d, id) {
+  return exact(d, ['id', 'productId', 'productName', 'variantLabel', 'unitSize', 'barcodeOrCode', 'status', 'updatedAt']) &&
+  d.id == id && isStr(d.productId, 1, 128) && d.status in ['active', 'archived'];
+}
+
+match /product_variants/{variantId} {
+  allow read: if ('businessId' in resource.data) ? isBusinessMember(resource.data.businessId) : true;
+  allow create, update: if ('businessId' in request.resource.data)
+  ? (isValidVariant01(request.resource.data, variantId) && ((resource == null && isBusinessOwnerOrManager(request.resource.data.businessId)) || (resource != null && isBusinessOwnerOrManager(resource.data.businessId) && unchanged(['id', 'businessId', 'productId', 'createdAt']))))
+  : (isStaff() && isValidVariant10(request.resource.data, variantId) && (resource == null || (!('businessId' in resource.data) && unchanged(['id']))));
+  allow delete: if false;
+}
+// 6. expenses/{expenseId} (Apps 01, 03, 17, 20 — 4-Way Isolation)
+function isValidExpense01(d, id) {
+  return exact(d, ['id', 'businessId', 'category', 'amountPesewas', 'paymentMethod', 'description', 'recordedByUid', 'recordedByName', 'businessDate', 'createdAt']) &&
+  d.id == id &&
+  posPesewas(d.amountPesewas) && d.paymentMethod in ['CASH', 'MOMO', 'BANK_TRANSFER'] && isStr(d.recordedByUid, 1, 128) && isYmd(d.businessDate);
+}
+
+function isValidExpense03(d, id) {
+  return hasOnly(d, ['id', 'uid', 'merchantOrPayee', 'categoryId', 'amountPesewas', 'channel', 'monthKey', 'businessDate', 'note', 'archived', 'createdAt', 'updatedAt']) && hasReq(d, ['id', 'uid', 'merchantOrPayee', 'categoryId', 'amountPesewas', 'channel', 'monthKey', 'businessDate', 'note', 'archived', 'createdAt']) &&
+  d.id == id && isStr(d.uid, 1, 128) && posPesewas(d.amountPesewas) &&
+  d.channel in ['MOMO', 'BANK', 'CASH'] && isMonthKey(d.monthKey) &&
+  isYmd(d.businessDate) && d.archived is bool;
+}
+
+function isValidExpense17(d, id) {
+  return exact(d, ['id', 'householdId', 'categoryId', 'categoryLabel', 'description', 'amountPesewas', 'spentDate', 'recordedByUid', 'createdAt']) &&
+  d.id == id &&
+  d.categoryId in ['food', 'transport', 'bills', 'health_school', 'household'] &&
+  posPesewas(d.amountPesewas) && isYmd(d.spentDate) &&
+  isStr(d.recordedByUid, 1, 128);
+}
+
+function isValidExpense20(d, id) {
+  return hasOnly(d, ['id', 'eventId', 'category', 'vendorName', 'entryType', 'amountPesewas', 'channel', 'receiptRef', 'reversesEntryId', 'reversalReason', 'recordedByUid', 'recordedByName', 'businessDate', 'createdAt']) && hasReq(d, ['id', 'eventId', 'category', 'vendorName', 'entryType', 'amountPesewas', 'channel', 'reversesEntryId', 'reversalReason', 'recordedByUid', 'recordedByName', 'businessDate', 'createdAt']) &&
+  d.id == id && d.entryType in ['EXPENSE', 'EXPENSE_REVERSAL'] &&
+  posPesewas(d.amountPesewas) && d.channel in ['MOMO', 'CASH_TABLE', 'BANK_TRANSFER'] && isStr(d.recordedByUid, 1, 128) && isYmd(d.businessDate) && (
+  (d.entryType == 'EXPENSE' && d.reversesEntryId == null && d.reversalReason == null) ||
+  (d.entryType == 'EXPENSE_REVERSAL' && isStr(d.reversesEntryId, 1, 128) && isStr(d.reversalReason, 1, 500))
+);
+}
+
+match /expenses/{expenseId} {
+  allow read: if ('businessId' in resource.data) ? isBusinessMember(resource.data.businessId) : (('uid' in resource.data) ? (isDocOwner() && !isAdmin()) : (('householdId' in resource.data) ? isHouseholdMember(resource.data.householdId) : (('eventId' in resource.data) ? isEventMember(resource.data.eventId) : false)));
+  allow create, update: if ('businessId' in request.resource.data)
+  ? (resource == null && isBusinessMember(request.resource.data.businessId) && request.resource.data.recordedByUid == request.auth.uid && isValidExpense01(request.resource.data, expenseId))
+  : (('uid' in request.resource.data)
+  ? (!isAdmin() && isValidExpense03(request.resource.data, expenseId) && ((resource == null && isOwner(request.resource.data.uid)) || (resource != null && isDocOwner() && !('businessId' in request.resource.data) && unchanged(['id', 'uid', 'createdAt']))))
+  : (('householdId' in request.resource.data)
+  ? (isValidExpense17(request.resource.data, expenseId) && ((resource == null && canAddHouseholdExpense(request.resource.data.householdId) && request.resource.data.recordedByUid == request.auth.uid) || (resource != null && isHouseholdMember(resource.data.householdId) && (isHouseholdOwner(resource.data.householdId) || resource.data.recordedByUid == request.auth.uid) && unchanged(['id', 'householdId', 'recordedByUid', 'createdAt']))))
+  : (resource == null && ('eventId' in request.resource.data) && isFinanceOfficer(request.resource.data.eventId) && request.resource.data.recordedByUid == request.auth.uid && isValidExpense20(request.resource.data, expenseId))));
+  allow delete: if ('householdId' in resource.data) && isHouseholdMember(resource.data.householdId) && (isHouseholdOwner(resource.data.householdId) || resource.data.recordedByUid == request.auth.uid);
+}
+// 7. customers/{customerId} (Apps 01 MarketMate, 15 CreditBook)
+function isValidCustomer(d, id) {
+  return optId(d, id, 128) &&
+  d.status in ['active', 'archived'] && isStr(d.createdByUid, 1, 128) && (
+  (exact(d, ['id', 'businessId', 'fullName', 'phone', 'area', 'status', 'createdByUid', 'createdAt', 'updatedAt']) &&
+  isStr(d.phone, 0, 30)) ||
+  (hasOnly(d, ['id', 'businessId', 'fullName', 'phone', 'landmarkOrArea', 'creditLimitPesewas', 'status', 'createdByUid', 'createdAt', 'updatedAt']) && hasReq(d, ['businessId', 'fullName', 'creditLimitPesewas', 'status', 'createdByUid']) &&
+  d.creditLimitPesewas is int && d.creditLimitPesewas >= 0 && d.creditLimitPesewas <= 1000000000 &&
+  optStr(d, 'phone', 0, 40))
+);
+}
+
+match /customers/{customerId} {
+  allow read: if isBusinessMember(resource.data.businessId);
+  allow create, update: if isValidCustomer(request.resource.data, customerId) && ((resource == null && isBusinessMember(request.resource.data.businessId) && request.resource.data.createdByUid == request.auth.uid) || (resource != null && isBusinessMember(resource.data.businessId) && unchanged(['id','businessId','createdByUid','createdAt'])));
+  allow delete: if false;
+}
+// 8. settings/{settingId} (Apps 01, 03, 15, 16, 19, 20 — 6-Way Keyed)
+function isValidSettings01(d, id) {
+  return hasOnly(d, ['id', 'businessId', 'aiAssistantEnabled', 'expenseCategories', 'updatedByUid', 'updatedAt', 'createdAt']) && hasReq(d, ['businessId', 'aiAssistantEnabled', 'expenseCategories', 'updatedByUid', 'updatedAt']) &&
+  optId(d, id, 128) && d.businessId == id && d.aiAssistantEnabled is bool &&
+  isStrList(d.expenseCategories, 0, 50, 80);
+}
+
+function isValidSettings15(d, id) {
+  return hasOnly(d, ['businessId', 'politeReminderTone', 'overdueGraceDays', 'aiWordingEnabled', 'updatedByUid', 'updatedAt', 'createdAt']) && hasReq(d, ['businessId', 'overdueGraceDays', 'aiWordingEnabled']) &&
+  d.businessId == id && d.overdueGraceDays is int &&
+  d.overdueGraceDays >= 0 && d.overdueGraceDays <= 30 && d.aiWordingEnabled is bool &&
+  (!('politeReminderTone' in d) || d.politeReminderTone in ['FORMAL', 'FRIENDLY_GHANA']);
+}
+
+function isValidSettings16(d, id) {
+  return hasOnly(d, ['groupId', 'allowMemberDirectoryView', 'gracePeriodDays', 'nonCustodialBannerAck', 'updatedByUid', 'updatedAt', 'createdAt']) && hasReq(d, ['groupId', 'allowMemberDirectoryView', 'gracePeriodDays', 'nonCustodialBannerAck', 'updatedByUid', 'updatedAt']) &&
+  d.groupId == id && d.allowMemberDirectoryView is bool &&
+  d.gracePeriodDays is int && d.gracePeriodDays >= 0 && d.gracePeriodDays <= 90 &&
+  d.nonCustodialBannerAck is bool;
+}
+
+function isValidSettings20(d, id) {
+  return hasOnly(d, ['eventId', 'aiWordingEnabled', 'showDonorAmountsToViewers', 'defaultAcknowledgementPrefix', 'updatedByUid', 'updatedAt', 'createdAt']) && hasReq(d, ['eventId', 'aiWordingEnabled', 'showDonorAmountsToViewers', 'defaultAcknowledgementPrefix', 'updatedByUid', 'updatedAt']) &&
+  d.eventId == id && d.aiWordingEnabled is bool && d.showDonorAmountsToViewers is bool;
+}
+
+function isValidSettings03(d, id) {
+  return exact(d, ['uid', 'paydayDayOfMonth', 'defaultChannel', 'aiInsightsPreview', 'updatedAt']) &&
+  d.uid == id && d.paydayDayOfMonth is int && d.paydayDayOfMonth >= 1 && d.paydayDayOfMonth <= 28 &&
+  d.defaultChannel in ['MOMO', 'BANK', 'CASH'] && d.aiInsightsPreview is bool;
+}
+
+function isValidSettings19(d, id) {
+  return exact(d, ['uid', 'defaultExpiryHours', 'requireHttpsPhotos', 'updatedAt']) &&
+  d.uid == id && d.defaultExpiryHours is number &&
+  d.defaultExpiryHours >= 1 && d.defaultExpiryHours <= 720 &&
+  d.requireHttpsPhotos is bool;
+}
+
+match /settings/{settingId} {
+  allow read: if (resource == null && (isOwner(settingId) || isBusinessMember(settingId) || isGroupMember(settingId) || isEventMember(settingId))) || (resource != null && (('businessId' in resource.data && isBusinessMember(settingId)) || ('groupId' in resource.data && isGroupMember(settingId)) || ('eventId' in resource.data && isEventMember(settingId)) || ('paydayDayOfMonth' in resource.data && isOwner(settingId) && !isAdmin()) || ('defaultExpiryHours' in resource.data && isOwner(settingId))));
+  allow create, update: if ('aiAssistantEnabled' in request.resource.data)
+  ? (isValidSettings01(request.resource.data, settingId) && request.resource.data.updatedByUid == request.auth.uid && ((resource == null && (isBusinessOwner(settingId) || isInitialBizOwnerBootstrap(settingId))) || (resource != null && isBusinessOwner(settingId) && unchanged(['businessId', 'createdAt']))))
+  : (('overdueGraceDays' in request.resource.data)
+  ? (isValidSettings15(request.resource.data, settingId) && isBusinessOwner(settingId) && (resource == null || unchanged(['businessId', 'createdAt'])))
+  : (('allowMemberDirectoryView' in request.resource.data)
+  ? (isValidSettings16(request.resource.data, settingId) && request.resource.data.updatedByUid == request.auth.uid && ((resource == null && (isGroupOwner(settingId) || isInitialGrpOwnerBootstrap(settingId))) || (resource != null && isGroupOwner(settingId) && unchanged(['groupId', 'createdAt']))))
+  : (('showDonorAmountsToViewers' in request.resource.data)
+  ? (isValidSettings20(request.resource.data, settingId) && request.resource.data.updatedByUid == request.auth.uid && ((resource == null && (isEventOwner(settingId) || isInitialEvtOwnerBootstrap(settingId))) || (resource != null && isEventOwner(settingId) && unchanged(['eventId', 'createdAt']))))
+  : (('paydayDayOfMonth' in request.resource.data)
+  ? (isOwner(settingId) && !isAdmin() && isValidSettings03(request.resource.data, settingId) && (resource == null || unchanged(['uid'])))
+  : (('defaultExpiryHours' in request.resource.data) && isOwner(settingId) && isValidSettings19(request.resource.data, settingId) && (resource == null || unchanged(['uid'])))))));
+  allow delete: if resource != null && 'defaultExpiryHours' in resource.data && isOwner(settingId);
+}
+// 9. audit_logs/{logId} (10 Apps — Strictly Immutable Append-Only)
+function isValidAuditLog(d, logId) {
+  return hasOnly(d, ['id', 'actorUid', 'actorName', 'actorRole', 'businessId', 'groupId', 'eventId', 'schoolId', 'scope', 'action', 'entityType', 'targetType', 'targetCollection', 'targetId', 'details', 'reason', 'summary', 'createdAt', 'timestamp']) && hasReq(d, ['actorUid', 'action']) &&
+  optId(d, logId, 128) &&
+  isStr(d.actorUid, 1, 128) &&
+  optStr(d, 'businessId', 1, 128) && optStr(d, 'groupId', 1, 128) &&
+  optStr(d, 'eventId', 1, 128) && optStr(d, 'schoolId', 1, 80) &&
+  (!('scope' in d) || d.scope in ['platform', 'household']) &&
+  (!('details' in d) || isStr(d.details, 0, 2000) || (d.details is map && d.details.keys().size() <= 20));
+}
+
+match /audit_logs/{logId} {
+  allow read: if ('businessId' in resource.data && resource.data.businessId is string)
+  ? (isAdmin() || isBusinessOwner(resource.data.businessId))
+  : (('groupId' in resource.data && resource.data.groupId is string)
+  ? isGroupMember(resource.data.groupId)
+  : (('eventId' in resource.data && resource.data.eventId is string)
+  ? isEventMember(resource.data.eventId)
+  : (('schoolId' in resource.data && resource.data.schoolId is string)
+  ? (isAdmin() || isSchoolAdmin(resource.data.schoolId))
+  : (('scope' in resource.data && resource.data.scope == 'household')
+  ? (isSignedIn() && resource.data.actorUid == request.auth.uid)
+  : (isStaff() || isTrotroModOrAdmin())))));
+
+  allow create: if isSignedIn() && request.resource.data.actorUid == request.auth.uid &&
+  isValidAuditLog(request.resource.data, logId) && (
+  ('businessId' in request.resource.data && request.resource.data.businessId is string &&
+  (isBusinessMember(request.resource.data.businessId) ||
+  isInitialBizOwnerBootstrap(request.resource.data.businessId))) ||
+  ('groupId' in request.resource.data && request.resource.data.groupId is string &&
+  (isGroupOfficer(request.resource.data.groupId) ||
+  isInitialGrpOwnerBootstrap(request.resource.data.groupId))) ||
+  ('eventId' in request.resource.data && request.resource.data.eventId is string &&
+  (isCommitteeOfficer(request.resource.data.eventId) ||
+  isInitialEvtOwnerBootstrap(request.resource.data.eventId))) ||
+  ('schoolId' in request.resource.data && request.resource.data.schoolId is string &&
+  (isSchoolAdmin(request.resource.data.schoolId) || isAdmin())) ||
+  ('scope' in request.resource.data && request.resource.data.scope == 'household') ||
+  isStaff() || isTrotroModOrAdmin()
+);
+
+allow update, delete: if false;
+}
+// 10. support_tickets/{ticketId} (Apps 01, 15, 16, 20)
+
+match /support_tickets/{ticketId} {
+  allow read: if isSignedIn() && (resource.data.createdByUid == request.auth.uid || isAdmin());
+  allow create, update: if isSignedIn() && request.resource.data.size() <= 20 && optId(request.resource.data, ticketId, 128) && request.resource.data.status in ['open', 'in_review', 'resolved'] && ((resource == null && request.resource.data.createdByUid == request.auth.uid && request.resource.data.status == 'open') || (resource != null && isAdmin() && unchanged(['id', 'createdByUid', 'businessName', 'groupName', 'eventTitle', 'subject', 'message', 'createdAt'])));
+  allow delete: if false;
+}
+// 11. locations/{locationId} (Apps 05, 07, 10, 13, 18 — Public Read, Staff Write)
+
+match /locations/{locationId} {
+  allow read: if true;
+  allow create, update: if isStaff() && request.resource.data.size() <= 14 && optId(request.resource.data, locationId, 128) && (resource == null || unchanged(['id', 'institutionId', 'createdAt']));
+  allow delete: if isStaff() && (('cellId' in resource.data) || ('corridor' in resource.data));
+}
+// 12. moderation_actions/{actionId} (Apps 05, 07, 10, 11, 12, 13 — Strictly Immutable)
+function isValidModerationAction(d, id) {
+  return hasOnly(d, ['id', 'actorUid', 'targetType', 'actionType', 'targetCollection', 'targetId', 'action', 'reason', 'createdAt']) && hasReq(d, ['actorUid', 'targetId', 'reason', 'createdAt']) &&
+  optId(d, id, 128) && isStr(d.actorUid, 1, 128) && (
+  (hasReq(d, ['targetType', 'action']) &&
+  d.targetType in ['REPORT', 'INSTITUTION', 'OFFICIAL_UPDATE', 'PHOTO_LINK', 'USER']) ||
+  (hasReq(d, ['actionType', 'targetCollection']) &&
+  d.targetCollection in [
+  'users', 'products', 'product_variants', 'locations', 'merchants', 'shops',
+  'prices', 'price_reports', 'professionals', 'verification_records', 'reviews',
+  'complaints', 'service_categories', 'farmers', 'produce_listings', 'market_prices',
+  'price_sources', 'crops', 'utility_reports', 'official_updates', 'outage_clusters',
+  'providers'
+  ])
+);
+}
+
+match /moderation_actions/{actionId} {
+  allow read: if isStaff();
+  allow create: if isStaff() && request.resource.data.actorUid == request.auth.uid &&
+  isValidModerationAction(request.resource.data, actionId);
+  allow update, delete: if false;
+}
+// 13. verification_records/{recordId} (Apps 06, 09, 11 — Strictly Immutable)
+function isValidVerRec06(d, id) {
+  return hasOnly(d, ['id', 'actorUid', 'targetType', 'targetId', 'action', 'notes', 'createdAt']) && hasReq(d, ['actorUid', 'targetType', 'targetId', 'action', 'notes', 'createdAt']) &&
+  optId(d, id, 128) && isStr(d.actorUid, 1, 128) &&
+  d.targetType in ['MEDICINE', 'PHARMACY', 'INVENTORY'];
+}
+
+function isValidVerRec09(d, id) {
+  return hasOnly(d, ['id', 'employerId', 'submittedByUid', 'registrationNumber', 'businessLandmark', 'status', 'reviewerUid', 'reviewNote', 'createdAt', 'updatedAt']) && hasReq(d, ['id', 'employerId', 'submittedByUid', 'registrationNumber', 'businessLandmark', 'status', 'createdAt', 'updatedAt']) &&
+  d.id == id && isStr(d.employerId, 1, 128) && isStr(d.submittedByUid, 1, 128) &&
+  d.status in ['pending', 'approved', 'rejected'];
+}
+
+function isValidVerRec11(d, id) {
+  return hasOnly(d, ['id', 'professionalId', 'ownerUid', 'idType', 'referenceNote', 'status', 'reviewedBy', 'createdAt', 'updatedAt']) && hasReq(d, ['id', 'professionalId', 'ownerUid', 'idType', 'referenceNote', 'status', 'createdAt', 'updatedAt']) &&
+  d.id == id && d.professionalId == id && isStr(d.ownerUid, 1, 128) &&
+  d.idType in ['ghana_card', 'drivers_licence', 'business_registration'] && d.status in ['pending', 'approved', 'rejected'];
+}
+
+match /verification_records/{recordId} {
+  allow read: if ('targetType' in resource.data)
+  ? isStaff()
+  : (('employerId' in resource.data)
+  ? (isStaff() || (isSignedIn() && resource.data.submittedByUid == request.auth.uid))
+  : (('professionalId' in resource.data)
+  ? (isStaff() || (isSignedIn() && resource.data.ownerUid == request.auth.uid))
+  : false));
+
+  allow create: if ('targetType' in request.resource.data)
+  ? (isStaff() && request.resource.data.actorUid == request.auth.uid &&
+  isValidVerRec06(request.resource.data, recordId))
+  : (('employerId' in request.resource.data)
+  ? (isSignedIn() && request.resource.data.submittedByUid == request.auth.uid &&
+  request.resource.data.status == 'pending' &&
+  (!('reviewerUid' in request.resource.data) || request.resource.data.reviewerUid == null) &&
+  isValidVerRec09(request.resource.data, recordId))
+  : (('professionalId' in request.resource.data)
+  ? (isProUser() && request.auth.uid == recordId &&
+  request.resource.data.ownerUid == request.auth.uid &&
+  request.resource.data.status == 'pending' &&
+  exists(/databases/$(database)/documents/professionals/$(recordId)) &&
+  isValidVerRec11(request.resource.data, recordId))
+  : false));
+
+  allow update, delete: if false;
+}
+// 14. alerts/{alertId} (App 06 PRIVATE health alert vs App 18 flood alert)
+function isValidAlert06(d, id) {
+  return hasOnly(d, ['id', 'uid', 'medicineId', 'preferredCity', 'status', 'createdAt', 'updatedAt']) && hasReq(d, ['uid', 'medicineId', 'preferredCity', 'status', 'createdAt']) &&
+  optId(d, id, 128) && isStr(d.uid, 1, 128) && isStr(d.medicineId, 1, 128) && d.status in ['ACTIVE', 'PAUSED'];
+}
+
+function isValidAlert18(d, id) {
+  return hasOnly(d, ['id', 'locationId', 'locationName', 'title', 'severity', 'issuedByLabel', 'authorityConfirmed', 'active', 'submittedByUid', 'verificationStatus', 'verifiedByUid', 'issuedAt']) && hasReq(d, ['id', 'locationId', 'locationName', 'title', 'severity', 'issuedByLabel', 'verificationStatus', 'issuedAt']) &&
+  d.id == id && isValidSeverity(d.severity) && optBool(d, 'authorityConfirmed') && optBool(d, 'active') &&
+  optStr(d, 'submittedByUid', 1, 128) && d.verificationStatus in ['pending', 'verified', 'rejected'] &&
+  (d.verificationStatus == 'verified' || !('authorityConfirmed' in d) || d.authorityConfirmed == false) &&
+  (!('verifiedByUid' in d) || d.verificationStatus in ['verified', 'rejected']);
+}
+
+match /alerts/{alertId} {
+  allow read: if ('medicineId' in resource.data) ? isDocOwner() : (('severity' in resource.data) && (resource.data.verificationStatus == 'verified' || isStaff() || (isSignedIn() && resource.data.get('submittedByUid', '') == request.auth.uid)));
+  allow create, update: if ('medicineId' in request.resource.data)
+  ? (isValidAlert06(request.resource.data, alertId) && ((resource == null && isSignedIn() && request.resource.data.uid == request.auth.uid) || (resource != null && isDocOwner() && !('severity' in request.resource.data) && unchanged(['id', 'uid', 'medicineId', 'createdAt']))))
+  : (('severity' in request.resource.data) && isValidAlert18(request.resource.data, alertId) && (
+  (resource == null && ((isVerifiedAuthority() && request.resource.data.get('submittedByUid', '') == request.auth.uid && request.resource.data.verificationStatus == 'pending' && !('verifiedByUid' in request.resource.data)) || (isStaff() && (!('submittedByUid' in request.resource.data) || request.resource.data.submittedByUid == request.auth.uid) && (!('verifiedByUid' in request.resource.data) || request.resource.data.verifiedByUid == request.auth.uid)))) ||
+  (resource != null && isStaff() && unchanged(['id', 'submittedByUid', 'issuedAt']) && isValidVerificationTransition(resource.data.verificationStatus, request.resource.data.verificationStatus))
+));
+allow delete: if ('medicineId' in resource.data) && isDocOwner();
+}
+// 15. official_updates/{updateId} (Apps 05 QueueGH, 13 UtilityWatch, 18 FloodWatch)
+function isValidOfficial05(d, id) {
+  return hasOnly(d, ['id', 'locationId', 'institutionId', 'authorUid', 'authorTitle', 'statusBanner', 'message', 'isOfficialInstitutionUpdate', 'activeUntil', 'createdAt', 'updatedAt']) && hasReq(d, ['locationId', 'institutionId', 'authorUid', 'authorTitle', 'statusBanner', 'message', 'isOfficialInstitutionUpdate', 'activeUntil', 'createdAt']) &&
+  optId(d, id, 128) && isStr(d.institutionId, 1, 128) &&
+  isStr(d.authorUid, 1, 128) &&
+  d.statusBanner in ['NORMAL_OPERATIONS', 'HIGH_DEMAND', 'SYSTEM_SLOWDOWN', 'CLOSED'] && d.isOfficialInstitutionUpdate == true;
+}
+
+function isValidOfficial13(d, id) {
+  return hasOnly(d, ['id', 'providerId', 'providerName', 'utilityType', 'kind', 'areaName', 'cellIds', 'message', 'startsAt', 'expectedRestoreAt', 'submittedByUid', 'verificationStatus', 'verifiedByUid', 'publishedAt', 'updatedAt']) && hasReq(d, ['id', 'providerId', 'providerName', 'utilityType', 'kind', 'areaName', 'cellIds', 'message', 'submittedByUid', 'verificationStatus', 'publishedAt', 'updatedAt']) &&
+  d.id == id && isStr(d.providerId, 1, 128) &&
+  d.utilityType in ['electricity', 'water', 'mobile_network'] &&
+  d.kind in ['planned_outage', 'fault_acknowledged', 'restored'] && d.cellIds is list && d.cellIds.size() >= 1 && d.cellIds.size() <= 20 &&
+  isStr(d.submittedByUid, 1, 128) && d.verificationStatus in ['pending', 'verified', 'rejected'];
+}
+
+function isValidOfficial18(d, id) {
+  return hasOnly(d, ['id', 'authorityName', 'roadId', 'roadName', 'passabilityOverride', 'message', 'submittedByUid', 'verificationStatus', 'verifiedByUid', 'publishedAt']) && hasReq(d, ['id', 'authorityName', 'roadId', 'roadName', 'passabilityOverride', 'message', 'submittedByUid', 'verificationStatus', 'publishedAt']) &&
+  d.id == id &&
+  isStr(d.roadId, 1, 64) &&
+  d.passabilityOverride in ['CLOSED', 'PASSABLE', 'CAUTION'] && isStr(d.submittedByUid, 1, 128) &&
+  d.verificationStatus in ['pending', 'verified', 'rejected'] &&
+  (!('verifiedByUid' in d) || d.verificationStatus in ['verified', 'rejected']);
+}
+
+match /official_updates/{updateId} {
+  allow read: if ('institutionId' in resource.data) ? true : (resource.data.get('verificationStatus', '') == 'verified' || isStaff() || (isSignedIn() && resource.data.get('submittedByUid', '') == request.auth.uid));
+  allow create, update: if ('institutionId' in request.resource.data)
+  ? (isSignedIn() && isValidOfficial05(request.resource.data, updateId) && (
+  (resource == null && request.resource.data.authorUid == request.auth.uid && (isStaff() || isQueueOperator(request.resource.data.institutionId))) ||
+  (resource != null && (isStaff() || (isQueueOperator(resource.data.institutionId) && resource.data.authorUid == request.auth.uid)) && unchanged(['id', 'locationId', 'institutionId', 'authorUid', 'isOfficialInstitutionUpdate', 'createdAt']))
+))
+: (('providerId' in request.resource.data)
+? (isSignedIn() && isValidOfficial13(request.resource.data, updateId) && (
+(resource == null && (isProviderUser() || isStaff()) && request.resource.data.submittedByUid == request.auth.uid && request.resource.data.verificationStatus == 'pending' && !('verifiedByUid' in request.resource.data)) ||
+(resource != null && isStaff() && onlyChanged(['verificationStatus', 'verifiedByUid', 'updatedAt']) && request.resource.data.verifiedByUid == request.auth.uid)
+))
+: (('roadId' in request.resource.data) && isValidOfficial18(request.resource.data, updateId) && (
+(resource == null && request.resource.data.submittedByUid == request.auth.uid && ((isVerifiedAuthority() && request.resource.data.verificationStatus == 'pending' && !('verifiedByUid' in request.resource.data)) || (isStaff() && (!('verifiedByUid' in request.resource.data) || request.resource.data.verifiedByUid == request.auth.uid)))) ||
+(resource != null && isStaff() && unchanged(['id', 'submittedByUid', 'publishedAt']) && isValidVerificationTransition(resource.data.verificationStatus, request.resource.data.verificationStatus))
+)));
+allow delete: if false;
+}
+// 16. payments/{paymentId} (Apps 14, 15, 16, 20 — All Append-Only)
+function isValidPayment14(d, id) {
+  return exact(d, ['id', 'schoolId', 'studentId', 'feeId', 'amountPesewas', 'method', 'receiptRef', 'recordedByUid', 'recordedAt']) &&
+  d.id == id &&
+  isStr(d.studentId, 1, 80) &&
+  d.amountPesewas is int && d.amountPesewas > 0 && d.amountPesewas <= 100000000 &&
+  d.method in ['cash', 'momo_receipt', 'bank_slip'] &&
+  isStr(d.recordedByUid, 1, 128);
+}
+
+function isValidPayment15(d, id) {
+  return hasOnly(d, ['id', 'businessId', 'customerId', 'entryType', 'amountPesewas', 'method', 'referenceNote', 'reversesEntryId', 'reversalReason', 'recordedByUid', 'recordedByName', 'businessDate', 'createdAt']) && hasReq(d, ['businessId', 'entryType', 'amountPesewas', 'method', 'recordedByUid']) &&
+  optId(d, id, 128) &&
+  d.entryType in ['PAYMENT', 'PAYMENT_REVERSAL'] &&
+  d.amountPesewas is int && d.amountPesewas > 0 && d.amountPesewas <= 1000000000 &&
+  d.method in ['CASH', 'MOMO', 'BANK_TRANSFER'] && isStr(d.recordedByUid, 1, 128) && optStr(d, 'reversesEntryId', 0, 128) &&
+  optStr(d, 'reversalReason', 0, 500) &&
+  (d.entryType == 'PAYMENT' || (isStr(d.reversesEntryId, 1, 128) && isStr(d.reversalReason, 3, 500)));
+}
+
+function isValidPayment16(d, id) {
+  return exact(d, ['id', 'groupId', 'memberId', 'memberName', 'direction', 'linkedLedgerId', 'amountPesewas', 'channel', 'externalReference', 'recordedByUid', 'recordedByName', 'businessDate', 'createdAt']) &&
+  d.id == id && d.direction in ['INBOUND_RECORD', 'OUTBOUND_RECORD', 'REVERSAL_RECORD'] && posPesewas(d.amountPesewas) &&
+  d.channel in ['CASH_RECORD', 'MOMO_RECORD', 'BANK_SLIP_RECORD'] && isStr(d.recordedByUid, 1, 128) && isYmd(d.businessDate);
+}
+
+function isValidPayment20(d, id) {
+  return hasOnly(d, ['id', 'eventId', 'direction', 'linkedRecordId', 'partyName', 'amountPesewas', 'channel', 'referenceCode', 'recordedByUid', 'recordedByName', 'businessDate', 'createdAt']) && hasReq(d, ['id', 'eventId', 'direction', 'linkedRecordId', 'partyName', 'amountPesewas', 'channel', 'recordedByUid', 'recordedByName', 'businessDate', 'createdAt']) &&
+  d.id == id && d.direction in ['INBOUND', 'OUTBOUND', 'REVERSAL'] &&
+  posPesewas(d.amountPesewas) && d.channel in ['MOMO', 'CASH_TABLE', 'BANK_TRANSFER'] && isStr(d.recordedByUid, 1, 128) && isYmd(d.businessDate);
+}
+
+match /payments/{paymentId} {
+  allow read: if ('schoolId' in resource.data)
+  ? (isSchoolAdmin(resource.data.schoolId) ||
+  isLinkedParent(resource.data.schoolId, resource.data.studentId) ||
+  isOwningStudent(resource.data.schoolId, resource.data.studentId))
+  : (('businessId' in resource.data)
+  ? isBusinessMember(resource.data.businessId)
+  : (('groupId' in resource.data)
+  ? isGroupMember(resource.data.groupId)
+  : (('eventId' in resource.data) ? isEventMember(resource.data.eventId) : false)));
+
+  allow create: if ('schoolId' in request.resource.data)
+  ? (isSchoolAdmin(request.resource.data.schoolId) &&
+  request.resource.data.recordedByUid == request.auth.uid &&
+  isValidPayment14(request.resource.data, paymentId))
+  : (('businessId' in request.resource.data)
+  ? (isBusinessMember(request.resource.data.businessId) &&
+  request.resource.data.recordedByUid == request.auth.uid &&
+  isValidPayment15(request.resource.data, paymentId))
+  : (('groupId' in request.resource.data)
+  ? (isGroupOfficer(request.resource.data.groupId) &&
+  request.resource.data.recordedByUid == request.auth.uid &&
+  isValidPayment16(request.resource.data, paymentId))
+  : (('eventId' in request.resource.data)
+  ? (isFinanceOfficer(request.resource.data.eventId) &&
+  request.resource.data.recordedByUid == request.auth.uid &&
+  isValidPayment20(request.resource.data, paymentId))
+  : false)));
+
+  allow update, delete: if false;
+}
+// 17. budgets/{budgetId} (App 03 private uid vs App 17 household)
+function isValidBudget03(d, id) {
+  return exact(d, ['id', 'uid', 'monthKey', 'categoryId', 'limitPesewas', 'createdAt', 'updatedAt']) &&
+  isStr(d.uid, 1, 128) && isMonthKey(d.monthKey) &&
+  id == d.uid + '_' + d.monthKey + '_' + d.categoryId && d.id == id &&
+  posPesewas(d.limitPesewas);
+}
+
+function isValidBudget17(d, id) {
+  return exact(d, ['id', 'householdId', 'weekStartDate', 'weeklyLimitPesewas', 'foodCapPesewas', 'updatedByUid', 'updatedAt']) &&
+  d.id == id && isYmd(d.weekStartDate) &&
+  posPesewas(d.weeklyLimitPesewas) && nnPesewas(d.foodCapPesewas) &&
+  d.foodCapPesewas <= d.weeklyLimitPesewas;
+}
+
+match /budgets/{budgetId} {
+  allow read: if ('uid' in resource.data) ? (isDocOwner() && !isAdmin()) : (('householdId' in resource.data) && isHouseholdMember(resource.data.householdId));
+  allow create, update: if ('uid' in request.resource.data)
+  ? (!isAdmin() && isValidBudget03(request.resource.data, budgetId) && ((resource == null && isOwner(request.resource.data.uid)) || (resource != null && isDocOwner() && unchanged(['id', 'uid', 'monthKey', 'categoryId', 'createdAt']))))
+  : (('householdId' in request.resource.data) && isValidBudget17(request.resource.data, budgetId) && isActiveHouseholdOwner(request.resource.data.householdId) && request.resource.data.updatedByUid == request.auth.uid && (resource == null || (isActiveHouseholdOwner(resource.data.householdId) && unchanged(['id', 'householdId']))));
+  allow delete: if ('householdId' in resource.data) && isActiveHouseholdOwner(resource.data.householdId);
+}
+// 18. savings_goals/{goalId} (App 03 private uid vs App 17 household)
+function isValidGoal03(d, id) {
+  return exact(d, ['id', 'uid', 'title', 'targetPesewas', 'savedPesewas', 'targetDate', 'note', 'active', 'createdAt', 'updatedAt']) &&
+  d.id == id && isStr(d.uid, 1, 128) &&
+  posPesewas(d.targetPesewas) && nnPesewas(d.savedPesewas) && isYmd(d.targetDate) && d.active is bool;
+}
+
+function isValidGoal17(d, id) {
+  return exact(d, ['id', 'householdId', 'title', 'targetPesewas', 'savedPesewas', 'updatedAt']) &&
+  d.id == id &&
+  posPesewas(d.targetPesewas) && nnPesewas(d.savedPesewas);
+}
+
+match /savings_goals/{goalId} {
+  allow read: if ('uid' in resource.data) ? (isDocOwner() && !isAdmin()) : (('householdId' in resource.data) && canViewIncomeAndSavings(resource.data.householdId));
+  allow create, update: if ('uid' in request.resource.data)
+  ? (!isAdmin() && isValidGoal03(request.resource.data, goalId) && ((resource == null && isOwner(request.resource.data.uid)) || (resource != null && isDocOwner() && unchanged(['id', 'uid', 'createdAt']))))
+  : (('householdId' in request.resource.data) && isValidGoal17(request.resource.data, goalId) && isActiveHouseholdOwner(request.resource.data.householdId) && (resource == null || (isActiveHouseholdOwner(resource.data.householdId) && unchanged(['id', 'householdId']))));
+  allow delete: if ('householdId' in resource.data) && isActiveHouseholdOwner(resource.data.householdId);
+}
+// 19. bills/{billId} (App 03 private uid vs App 17 household)
+function isValidBill03(d, id) {
+  return exact(d, ['id', 'uid', 'title', 'categoryId', 'amountPesewas', 'dueDate', 'status', 'paidAt', 'createdAt', 'updatedAt']) &&
+  d.id == id && isStr(d.uid, 1, 128) && posPesewas(d.amountPesewas) && isYmd(d.dueDate) &&
+  d.status in ['upcoming', 'paid'];
+}
+
+function isValidBill17(d, id) {
+  return exact(d, ['id', 'householdId', 'providerLabel', 'amountPesewas', 'dueDate', 'paid', 'updatedAt']) &&
+  d.id == id &&
+  posPesewas(d.amountPesewas) && isYmd(d.dueDate) && d.paid is bool;
+}
+
+match /bills/{billId} {
+  allow read: if ('uid' in resource.data) ? (isDocOwner() && !isAdmin()) : (('householdId' in resource.data) && canViewBills(resource.data.householdId));
+  allow create, update: if ('uid' in request.resource.data)
+  ? (!isAdmin() && isValidBill03(request.resource.data, billId) && ((resource == null && isOwner(request.resource.data.uid)) || (resource != null && isDocOwner() && unchanged(['id', 'uid', 'createdAt']))))
+  : (('householdId' in request.resource.data) && isValidBill17(request.resource.data, billId) && isActiveHouseholdOwner(request.resource.data.householdId) && (resource == null || (isActiveHouseholdOwner(resource.data.householdId) && unchanged(['id', 'householdId']))));
+  allow delete: if ('householdId' in resource.data) && isActiveHouseholdOwner(resource.data.householdId);
+}
+// 20. contributions/{contributionId} (Apps 16 Susu, 20 Event — Append-Only)
+function isValidContribution16(d, id) {
+  return hasOnly(d, ['id', 'groupId', 'memberId', 'memberName', 'scheduleId', 'periodCode', 'entryType', 'amountPesewas', 'paymentId', 'method', 'receiptRef', 'reversesEntryId', 'reversalReason', 'recordedByUid', 'recordedByName', 'businessDate', 'createdAt']) && hasReq(d, ['id', 'groupId', 'memberId', 'memberName', 'periodCode', 'entryType', 'amountPesewas', 'paymentId', 'method', 'receiptRef', 'reversesEntryId', 'reversalReason', 'recordedByUid', 'recordedByName', 'businessDate', 'createdAt']) &&
+  d.id == id && d.entryType in ['CONTRIBUTION', 'CONTRIBUTION_REVERSAL'] &&
+  posPesewas(d.amountPesewas) &&
+  d.method in ['CASH_RECORD', 'MOMO_RECORD', 'BANK_SLIP_RECORD'] && isStr(d.recordedByUid, 1, 128) && isYmd(d.businessDate) && (
+  (d.entryType == 'CONTRIBUTION' && d.reversesEntryId == null && d.reversalReason == null) ||
+  (d.entryType == 'CONTRIBUTION_REVERSAL' && isStr(d.reversesEntryId, 1, 128) && isStr(d.reversalReason, 1, 500))
+);
+}
+
+function isValidContribution20(d, id) {
+  return hasOnly(d, ['id', 'eventId', 'memberId', 'contributorName', 'contributorPhone', 'linkedPledgeId', 'entryType', 'amountPesewas', 'paymentId', 'channel', 'receiptNumber', 'acknowledgementNote', 'reversesEntryId', 'reversalReason', 'recordedByUid', 'recordedByName', 'businessDate', 'createdAt']) && hasReq(d, ['id', 'eventId', 'contributorName', 'entryType', 'amountPesewas', 'paymentId', 'channel', 'receiptNumber', 'reversesEntryId', 'reversalReason', 'recordedByUid', 'recordedByName', 'businessDate', 'createdAt']) &&
+  d.id == id && d.entryType in ['CONTRIBUTION', 'CONTRIBUTION_REVERSAL'] &&
+  posPesewas(d.amountPesewas) &&
+  d.channel in ['MOMO', 'CASH_TABLE', 'BANK_TRANSFER'] && isStr(d.recordedByUid, 1, 128) && isYmd(d.businessDate) && (
+  (d.entryType == 'CONTRIBUTION' && d.reversesEntryId == null && d.reversalReason == null) ||
+  (d.entryType == 'CONTRIBUTION_REVERSAL' && isStr(d.reversesEntryId, 1, 128) && isStr(d.reversalReason, 1, 500))
+);
+}
+
+match /contributions/{contributionId} {
+  allow read: if ('groupId' in resource.data)
+  ? isGroupMember(resource.data.groupId)
+  : (('eventId' in resource.data) && isEventMember(resource.data.eventId));
+  allow create: if ('groupId' in request.resource.data)
+  ? (isGroupOfficer(request.resource.data.groupId) &&
+  request.resource.data.recordedByUid == request.auth.uid &&
+  isValidContribution16(request.resource.data, contributionId))
+  : (('eventId' in request.resource.data) &&
+  isFinanceOfficer(request.resource.data.eventId) &&
+  request.resource.data.recordedByUid == request.auth.uid &&
+  isValidContribution20(request.resource.data, contributionId));
+  allow update, delete: if false;
+}
+// 21. announcements/{announcementId} (App 14 school vs App 20 event)
+function isValidAnn14(d, id) {
+  return hasOnly(d, ['id', 'schoolId', 'classId', 'title', 'body', 'authorUid', 'createdAt']) && hasReq(d, ['id', 'schoolId', 'title', 'body', 'authorUid', 'createdAt']) &&
+  d.id == id &&
+  optStr(d, 'classId', 1, 80) &&
+  isStr(d.authorUid, 1, 128);
+}
+
+function isValidAnn20(d, id) {
+  return hasOnly(d, ['id', 'eventId', 'title', 'body', 'audience', 'pinned', 'postedByUid', 'postedByName', 'createdAt', 'updatedAt']) && hasReq(d, ['id', 'eventId', 'title', 'body', 'audience', 'pinned', 'postedByUid', 'postedByName', 'createdAt']) &&
+  d.id == id && d.audience in ['ALL_MEMBERS', 'COMMITTEE_ONLY'] &&
+  d.pinned is bool && isStr(d.postedByUid, 1, 128);
+}
+
+match /announcements/{announcementId} {
+  allow read: if ('schoolId' in resource.data) ? (isSchoolMember(resource.data.schoolId) || isAdmin()) : (('eventId' in resource.data) && (isCommitteeOfficer(resource.data.eventId) || (resource.data.audience == 'ALL_MEMBERS' && isEventMember(resource.data.eventId))));
+  allow create, update: if ('schoolId' in request.resource.data)
+  ? (isValidAnn14(request.resource.data, announcementId) && ((resource == null && (isSchoolAdmin(request.resource.data.schoolId) || isSchoolTeacher(request.resource.data.schoolId)) && request.resource.data.authorUid == request.auth.uid) || (resource != null && (isSchoolAdmin(resource.data.schoolId) || (isSchoolTeacher(resource.data.schoolId) && resource.data.authorUid == request.auth.uid)) && unchanged(['id', 'schoolId', 'authorUid', 'createdAt']))))
+  : (('eventId' in request.resource.data) && isValidAnn20(request.resource.data, announcementId) && ((resource == null && isCommitteeOfficer(request.resource.data.eventId) && request.resource.data.postedByUid == request.auth.uid) || (resource != null && isCommitteeOfficer(resource.data.eventId) && unchanged(['id', 'eventId', 'postedByUid', 'createdAt']))));
+  allow delete: if ('schoolId' in resource.data) && (isSchoolAdmin(resource.data.schoolId) || (isSchoolTeacher(resource.data.schoolId) && resource.data.authorUid == request.auth.uid));
+}
+// 22. photo_links/{linkId} (Apps 07 FixMyArea, 18 FloodWatch — HTTPS Only)
+function isValidPhotoLink(d, id) {
+  return hasOnly(d, ['id', 'reportId', 'uploaderUid', 'uid', 'photoUrl', 'caption', 'aiLabel', 'aiSuggestedSeverity', 'createdAt']) && hasReq(d, ['photoUrl']) && optId(d, id, 128) &&
+  isHttpsUrl(d.photoUrl, 2048) &&
+  optStr(d, 'reportId', 1, 128) && optStr(d, 'uploaderUid', 1, 128) &&
+  optStr(d, 'uid', 1, 128) &&
+  (!('aiLabel' in d) || d.aiLabel == 'unverified') &&
+  (!('aiSuggestedSeverity' in d) || isValidSeverity(d.aiSuggestedSeverity));
+}
+
+match /photo_links/{linkId} {
+  allow read: if true;
+  allow create, update: if isSignedIn() && isValidPhotoLink(request.resource.data, linkId) && ((resource == null && (!('uploaderUid' in request.resource.data) || request.resource.data.uploaderUid == request.auth.uid) && (!('uid' in request.resource.data) || request.resource.data.uid == request.auth.uid)) || (resource != null && isStaff() && !('caption' in resource.data) && unchanged(['id','photoUrl','uploaderUid','uid','createdAt'])));
+  allow delete: if isFixMyAreaOfficial() || (isSignedIn() && resource.data.get('uploaderUid', '') == request.auth.uid);
+}
+// 23. categories/{categoryId} (App 03 system/private vs App 07 public civic)
+function isValidCat03(d, id) {
+  return hasOnly(d, ['id', 'uid', 'name', 'kind', 'isSystem', 'active', 'createdAt', 'updatedAt']) && hasReq(d, ['id', 'uid', 'name', 'kind', 'isSystem', 'active', 'createdAt']) &&
+  d.id == id && d.kind in ['INCOME', 'EXPENSE'] &&
+  d.isSystem is bool && d.active is bool &&
+  ((d.isSystem == true && d.uid == null) || (d.isSystem == false && isStr(d.uid, 1, 128)));
+}
+
+function isValidCat07(d, id) {
+  return hasOnly(d, ['id', 'name', 'defaultAgencyId', 'severityHint', 'isActive', 'createdAt', 'updatedAt']) && hasReq(d, ['name', 'defaultAgencyId', 'severityHint', 'isActive']) &&
+  optId(d, id, 128) &&
+  d.severityHint in ['ROUTINE', 'HIGH_HAZARD', 'EMERGENCY_DRAINAGE'] && d.isActive is bool;
+}
+
+match /categories/{categoryId} {
+  allow read: if ('defaultAgencyId' in resource.data) ? true : (isSignedIn() && (resource.data.get('isSystem', false) == true || (resource.data.get('uid', '') == request.auth.uid && !isAdmin())));
+  allow create, update: if ('defaultAgencyId' in request.resource.data)
+  ? (isStaff() && isValidCat07(request.resource.data, categoryId) && (resource == null || unchanged(['id', 'createdAt'])))
+  : (isSignedIn() && isValidCat03(request.resource.data, categoryId) && (
+  (resource == null && ((request.resource.data.isSystem == true && request.resource.data.uid == null && isAdmin()) || (request.resource.data.isSystem == false && request.resource.data.uid == request.auth.uid && !isAdmin()))) ||
+  (resource != null && unchanged(['id', 'uid', 'isSystem', 'createdAt']) && ((resource.data.isSystem == true && resource.data.uid == null && isAdmin()) || (resource.data.isSystem == false && isDocOwner() && !isAdmin())))
+));
+allow delete: if false;
+}
+// 24. prices/{priceId} (App 06 pharmacy price vs App 10 market price ledger)
+function isValidPrice06(d, id) {
+  return hasOnly(d, ['id', 'pharmacyId', 'medicineId', 'indicativePricePesewas', 'priceDate', 'packUnitLabel', 'updatedByUid', 'updatedAt', 'createdAt']) && hasReq(d, ['pharmacyId', 'medicineId', 'indicativePricePesewas', 'priceDate', 'packUnitLabel', 'updatedByUid', 'updatedAt']) &&
+  optId(d, id, 300) && isStr(d.pharmacyId, 1, 128) && isStr(d.medicineId, 1, 128) &&
+  id == d.pharmacyId + '_' + d.medicineId &&
+  d.indicativePricePesewas is int && d.indicativePricePesewas > 0 && d.indicativePricePesewas <= 1000000000 &&
+  isYmd(d.priceDate);
+}
+
+function isValidPrice10(d, id) {
+  return hasOnly(d, ['id', 'productId', 'variantId', 'locationId', 'locationName', 'shopId', 'merchantId', 'submitterUid', 'submitterRole', 'sourceType', 'pricePesewas', 'observedDate', 'observedAt', 'status']) && hasReq(d, ['id', 'productId', 'variantId', 'locationId', 'locationName', 'submitterUid', 'submitterRole', 'sourceType', 'pricePesewas', 'observedDate', 'observedAt', 'status']) &&
+  d.id == id && isStr(d.productId, 1, 128) && isStr(d.variantId, 1, 128) && optStr(d, 'merchantId', 1, 128) && d.submitterRole in ['contributor', 'merchant'] &&
+  d.sourceType in ['community', 'verified_merchant', 'unverified_merchant'] &&
+  d.pricePesewas is int && d.pricePesewas > 0 && d.pricePesewas <= 100000000 &&
+  isYmd(d.observedDate) &&
+  d.status in ['active', 'flagged', 'archived'];
+}
+
+function isValidPrice10ShopLink(d) {
+  let sPath = /databases/$(database)/documents/shops/$(d.shopId);
+  return !('shopId' in d) || (exists(sPath) && get(sPath).data.merchantId == d.merchantId);
+}
+
+function isValidPrice10Provenance(d) {
+  return (d.sourceType == 'community' && !('merchantId' in d) && !('shopId' in d)) ||
+  (d.sourceType == 'verified_merchant' && d.submitterRole == 'merchant' &&
+  'merchantId' in d && isMerchantOwner(d.merchantId) &&
+  get(/databases/$(database)/documents/merchants/$(d.merchantId)).data.verificationStatus == 'verified' &&
+  isValidPrice10ShopLink(d)) ||
+  (d.sourceType == 'unverified_merchant' && d.submitterRole == 'merchant' &&
+  'merchantId' in d && isMerchantOwner(d.merchantId) && isValidPrice10ShopLink(d));
+}
+
+match /prices/{priceId} {
+  allow read: if ('pharmacyId' in resource.data) ? true : (resource.data.get('status', '') in ['active', 'flagged'] || isStaff());
+  allow create, update: if ('pharmacyId' in request.resource.data)
+  ? (isValidPrice06(request.resource.data, priceId) && isPharmacyOperator(request.resource.data.pharmacyId) && request.resource.data.updatedByUid == request.auth.uid && (resource == null || (isPharmacyOperator(resource.data.pharmacyId) && unchanged(['id', 'pharmacyId', 'medicineId', 'createdAt']))))
+  : (('productId' in request.resource.data) && isValidPrice10(request.resource.data, priceId) && (
+  (resource == null && isSignedIn() && request.resource.data.submitterUid == request.auth.uid && request.resource.data.status == 'active' && isValidPrice10Provenance(request.resource.data)) ||
+  (resource != null && isStaff() && onlyChanged(['status']))
+));
+allow delete: if false;
+}
+// 25. reports/{reportId} (App 07 public civic report vs App 20 PRIVATE event report)
+function isValidReport07(d, id) {
+  // Strict Act 843 non-PII allowlist (NO reporterName/reporterEmail/reporterPhone)
+  return hasOnly(d, ['id', 'categoryId', 'locationId', 'assemblyCode', 'approximateArea', 'publicLandmark', 'title', 'description', 'reporterUid', 'officialStatus', 'assignedAgencyId', 'duplicateOfReportId', 'resolutionSummary', 'estimatedRepairCostPesewas', 'createdAt', 'updatedAt']) && hasReq(d, ['categoryId', 'locationId', 'assemblyCode', 'approximateArea', 'publicLandmark', 'title', 'description', 'reporterUid', 'officialStatus', 'assignedAgencyId', 'duplicateOfReportId', 'resolutionSummary', 'estimatedRepairCostPesewas', 'createdAt', 'updatedAt']) &&
+  optId(d, id, 128) &&
+  isStr(d.assemblyCode, 1, 32) && isStr(d.reporterUid, 1, 128) &&
+  d.officialStatus in ['SUBMITTED', 'UNDER_REVIEW', 'ASSIGNED', 'IN_PROGRESS', 'RESOLVED', 'DUPLICATE'] &&
+  d.duplicateOfReportId != id &&
+  nnPesewas(d.estimatedRepairCostPesewas);
+}
+
+function isValidReport20(d, id) {
+  return exact(d, ['id', 'eventId', 'reportTitle', 'asOfDate', 'expectedTotalPesewas', 'pledgedNetPesewas', 'receivedNetPesewas', 'outstandingTotalPesewas', 'expensesNetPesewas', 'remainingBalancePesewas', 'publishedByUid', 'publishedByName', 'createdAt']) &&
+  d.id == id &&
+  isYmd(d.asOfDate) && nnPesewas(d.expectedTotalPesewas) &&
+  nnPesewas(d.pledgedNetPesewas) && nnPesewas(d.receivedNetPesewas) &&
+  nnPesewas(d.outstandingTotalPesewas) && nnPesewas(d.expensesNetPesewas) &&
+  d.remainingBalancePesewas is int &&
+  d.remainingBalancePesewas == d.receivedNetPesewas - d.expensesNetPesewas;
+}
+
+match /reports/{reportId} {
+  allow read: if ('eventId' in resource.data) ? isEventMember(resource.data.eventId) : ('officialStatus' in resource.data);
+  allow create, update: if ('eventId' in request.resource.data)
+  ? (resource == null && isFinanceOfficer(request.resource.data.eventId) && request.resource.data.publishedByUid == request.auth.uid && isValidReport20(request.resource.data, reportId))
+  : (('officialStatus' in request.resource.data) && isValidReport07(request.resource.data, reportId) && (
+  (resource == null && isSignedIn() && request.resource.data.reporterUid == request.auth.uid && request.resource.data.officialStatus == 'SUBMITTED' && request.resource.data.assignedAgencyId == '' && request.resource.data.duplicateOfReportId == '' && request.resource.data.resolutionSummary == '' && request.resource.data.estimatedRepairCostPesewas == 0) ||
+  (resource != null && isFixMyAreaOfficial() && unchanged(['id', 'categoryId', 'locationId', 'assemblyCode', 'approximateArea', 'publicLandmark', 'title', 'description', 'reporterUid', 'createdAt']))
+));
+allow delete: if false;
+}
+// Section 3: App-Specific Collections (Apps 01–10)
+
+// ---------- App 01: MarketMate GH (7 collections) ----------
+function isValidInvTx(d, id) {
+  return hasOnly(d, ['id', 'businessId', 'productId', 'variantId', 'txType', 'quantityDelta', 'reason', 'referenceSaleId', 'supplierId', 'recordedByUid', 'recordedByName', 'businessDate', 'createdAt']) && hasReq(d, ['id', 'businessId', 'productId', 'variantId', 'txType', 'quantityDelta', 'reason', 'recordedByUid', 'recordedByName', 'businessDate', 'createdAt']) &&
+  d.id == id && isStr(d.productId, 1, 128) &&
+  isStr(d.variantId, 1, 128) && d.txType in ['RESTOCK', 'SALE_OUT', 'ADJUSTMENT', 'RETURN_IN'] &&
+  d.quantityDelta is int && d.quantityDelta != 0 &&
+  d.quantityDelta >= -100000 && d.quantityDelta <= 100000 && (
+  (d.txType == 'SALE_OUT' && d.quantityDelta < 0) ||
+  (d.txType in ['RESTOCK', 'RETURN_IN'] && d.quantityDelta > 0) ||
+  d.txType == 'ADJUSTMENT'
+) && isStr(d.recordedByUid, 1, 128) && isYmd(d.businessDate);
+}
+
+match /inventory_transactions/{invTxId} {
+  allow read: if isBusinessMember(resource.data.businessId);
+  allow create: if isBusinessMember(request.resource.data.businessId) &&
+  isValidInvTx(request.resource.data, invTxId) &&
+  request.resource.data.recordedByUid == request.auth.uid && (
+  (request.resource.data.txType == 'SALE_OUT' && request.resource.data.quantityDelta < 0) ||
+  (isBusinessOwnerOrManager(request.resource.data.businessId) &&
+  request.resource.data.txType in ['RESTOCK', 'ADJUSTMENT', 'RETURN_IN'])
+);
+allow update, delete: if false;
+}
+
+function isValidSale(d, id) {
+  return hasOnly(d, ['id', 'businessId', 'customerId', 'paymentMode', 'totalPesewas', 'amountPaidPesewas', 'creditAmountPesewas', 'itemCount', 'recordedByUid', 'recordedByName', 'businessDate', 'createdAt']) && hasReq(d, ['id', 'businessId', 'paymentMode', 'totalPesewas', 'amountPaidPesewas', 'creditAmountPesewas', 'itemCount', 'recordedByUid', 'recordedByName', 'businessDate', 'createdAt']) &&
+  d.id == id &&
+  d.paymentMode in ['CASH', 'MOMO', 'CREDIT', 'PARTIAL_CREDIT'] &&
+  posPesewas(d.totalPesewas) && nnPesewas(d.amountPaidPesewas) &&
+  nnPesewas(d.creditAmountPesewas) &&
+  d.totalPesewas == d.amountPaidPesewas + d.creditAmountPesewas &&
+  d.itemCount is int && d.itemCount > 0 && d.itemCount <= 1000 &&
+  isStr(d.recordedByUid, 1, 128) &&
+  isYmd(d.businessDate);
+}
+
+match /sales/{saleId} {
+  allow read: if isBusinessMember(resource.data.businessId);
+  allow create: if isBusinessMember(request.resource.data.businessId) &&
+  request.resource.data.recordedByUid == request.auth.uid &&
+  isValidSale(request.resource.data, saleId);
+  allow update, delete: if false;
+}
+
+function isValidSaleItem(d, id) {
+  return exact(d, ['id', 'businessId', 'saleId', 'productId', 'variantId', 'productNameSnapshot', 'variantLabelSnapshot', 'quantity', 'unitPriceSnapshotPesewas', 'unitCostSnapshotPesewas', 'lineTotalPesewas', 'createdAt']) &&
+  d.id == id &&
+  isStr(d.productId, 1, 128) && isStr(d.variantId, 1, 128) &&
+  d.quantity is int && d.quantity > 0 && d.quantity <= 100000 &&
+  posPesewas(d.unitPriceSnapshotPesewas) && nnPesewas(d.unitCostSnapshotPesewas) &&
+  posPesewas(d.lineTotalPesewas) &&
+  d.lineTotalPesewas == d.quantity * d.unitPriceSnapshotPesewas;
+}
+
+match /sale_items/{saleItemId} {
+  allow read: if isBusinessMember(resource.data.businessId);
+  allow create: if isBusinessMember(request.resource.data.businessId) &&
+  isValidSaleItem(request.resource.data, saleItemId);
+  allow update, delete: if false;
+}
+
+function isValidCustomerCredit(d, id) {
+  return hasOnly(d, ['id', 'businessId', 'customerId', 'saleId', 'entryType', 'amountPesewas', 'dueDate', 'note', 'recordedByUid', 'businessDate', 'createdAt']) && hasReq(d, ['id', 'businessId', 'customerId', 'entryType', 'amountPesewas', 'dueDate', 'note', 'recordedByUid', 'businessDate', 'createdAt']) &&
+  d.id == id && d.entryType in ['CREDIT', 'CREDIT_REVERSAL'] &&
+  posPesewas(d.amountPesewas) && isYmd(d.dueDate) &&
+  isStr(d.recordedByUid, 1, 128) && isYmd(d.businessDate);
+}
+
+match /customer_credit/{creditId} {
+  allow read: if isBusinessMember(resource.data.businessId);
+  allow create: if isBusinessMember(request.resource.data.businessId) &&
+  request.resource.data.recordedByUid == request.auth.uid &&
+  isValidCustomerCredit(request.resource.data, creditId);
+  allow update, delete: if false;
+}
+
+function isValidCreditPayment(d, id) {
+  return exact(d, ['id', 'businessId', 'customerId', 'entryType', 'amountPesewas', 'method', 'referenceNote', 'recordedByUid', 'recordedByName', 'businessDate', 'createdAt']) &&
+  d.id == id &&
+  d.entryType in ['PAYMENT', 'PAYMENT_REVERSAL'] && posPesewas(d.amountPesewas) &&
+  d.method in ['CASH', 'MOMO', 'BANK_TRANSFER'] &&
+  isStr(d.recordedByUid, 1, 128) &&
+  isYmd(d.businessDate);
+}
+
+match /credit_payments/{paymentId} {
+  allow read: if isBusinessMember(resource.data.businessId);
+  allow create: if isBusinessMember(request.resource.data.businessId) &&
+  request.resource.data.recordedByUid == request.auth.uid &&
+  isValidCreditPayment(request.resource.data, paymentId);
+  allow update, delete: if false;
+}
+
+match /suppliers/{supplierId} {
+  allow read: if isBusinessMember(resource.data.businessId);
+  allow create, update: if request.resource.data.size() <= 11 && request.resource.data.id == supplierId && request.resource.data.status in ['active', 'archived'] && ((resource == null && isBusinessOwnerOrManager(request.resource.data.businessId)) || (resource != null && isBusinessOwnerOrManager(resource.data.businessId) && unchanged(['id', 'businessId', 'createdAt'])));
+  allow delete: if false;
+}
+
+match /notifications/{notifId} {
+  allow read: if isBusinessMember(resource.data.businessId);
+  allow create, update: if request.resource.data.size() <= 9 && request.resource.data.id == notifId && request.resource.data.read is bool && ((resource == null && isBusinessMember(request.resource.data.businessId)) || (resource != null && isBusinessMember(resource.data.businessId) && unchanged(['id', 'businessId', 'type', 'title', 'message', 'createdAt'])));
+  allow delete: if false;
+}
+
+// ---------- App 02: TrotroLive (9 collections) ----------
+function isValidModerator(d, uid) {
+  return hasOnly(d, ['uid', 'fullName', 'corridorScope', 'role', 'active', 'assignedByUid', 'createdAt', 'updatedAt']) && hasReq(d, ['uid', 'fullName', 'corridorScope', 'role', 'active', 'assignedByUid', 'createdAt']) &&
+  d.uid == uid &&
+  d.role in ['moderator', 'admin'] && d.active is bool;
+}
+
+match /moderators/{uid} {
+  allow read: if isOwner(uid) || isTrotroModOrAdmin();
+  allow create, update: if isValidModerator(request.resource.data, uid) && isAdmin() && (resource == null || unchanged(['uid','createdAt']));
+  allow delete: if false;
+}
+match /stations/{stationId} {
+  allow read: if isSignedIn();
+  allow create, update: if isTrotroModOrAdmin() && request.resource.data.size() <= 14 &&
+  request.resource.data.id == stationId && request.resource.data.updatedByUid == request.auth.uid &&
+  (resource == null || unchanged(['id']));
+  allow delete: if false;
+}
+match /routes/{routeId} {
+  allow read: if isSignedIn();
+  allow create, update: if isTrotroModOrAdmin() && request.resource.data.size() <= 15 &&
+  request.resource.data.id == routeId && request.resource.data.updatedByUid == request.auth.uid &&
+  (resource == null || unchanged(['id']));
+  allow delete: if false;
+}
+match /route_segments/{segmentId} {
+  allow read: if isSignedIn();
+  allow create, update: if isTrotroModOrAdmin() && request.resource.data.size() <= 10 &&
+  request.resource.data.id == segmentId && (resource == null || unchanged(['id', 'routeId']));
+  allow delete: if false;
+}
+match /route_stops/{stopId} {
+  allow read: if isSignedIn();
+  allow create, update: if isTrotroModOrAdmin() && request.resource.data.size() <= 10 &&
+  request.resource.data.id == stopId && (resource == null || unchanged(['id', 'routeId']));
+  allow delete: if false;
+}
+match /fares/{fareId} {
+  allow read: if isSignedIn();
+  allow create, update: if isTrotroModOrAdmin() && request.resource.data.size() <= 12 &&
+  request.resource.data.id == fareId && request.resource.data.verifiedByUid == request.auth.uid &&
+  request.resource.data.amountPesewas is int && request.resource.data.amountPesewas > 0 &&
+  request.resource.data.amountPesewas <= 50000 &&
+  (resource == null || unchanged(['id', 'routeId']));
+  allow delete: if false;
+}
+
+match /fare_reports/{reportId} {
+  allow read: if isSignedIn();
+  allow create, update: if request.resource.data.size() <= 15 && request.resource.data.id == reportId && request.resource.data.reportedPesewas is int && request.resource.data.reportedPesewas > 0 && request.resource.data.reportedPesewas <= 50000 && ((resource == null && isSignedIn() && request.resource.data.reporterUid == request.auth.uid && request.resource.data.status == 'pending_review' && request.resource.data.moderationNote == '' && request.resource.data.reviewedAt == null && request.resource.data.reviewedByUid == null) || (resource != null && isTrotroModOrAdmin() && request.resource.data.status in ['verified', 'disputed'] && request.resource.data.reviewedByUid == request.auth.uid && unchanged(['id', 'routeId', 'originStationId', 'destinationStationId', 'reportedPesewas', 'mateNote', 'reporterUid', 'reporterName', 'businessDate', 'createdAt'])));
+  allow delete: if false;
+}
+
+match /route_reports/{reportId} {
+  allow read: if isSignedIn();
+  allow create, update: if request.resource.data.size() <= 13 && request.resource.data.id == reportId && ((resource == null && isSignedIn() && request.resource.data.reporterUid == request.auth.uid && request.resource.data.status == 'pending_review' && request.resource.data.moderationNote == '' && request.resource.data.reviewedAt == null && request.resource.data.reviewedByUid == null) || (resource != null && isTrotroModOrAdmin() && request.resource.data.status in ['verified', 'disputed', 'resolved'] && request.resource.data.reviewedByUid == request.auth.uid && unchanged(['id', 'routeId', 'stationId', 'reportType', 'summary', 'reporterUid', 'reporterName', 'createdAt'])));
+  allow delete: if false;
+}
+
+function isValidSavedRoute(d, id) {
+  return exact(d, ['id', 'uid', 'label', 'originStationId', 'destinationStationId', 'preferredRouteId', 'createdAt']) &&
+  isStr(d.uid, 1, 128) &&
+  d.originStationId != d.destinationStationId &&
+  id == d.uid + '_' + d.originStationId + '_' + d.destinationStationId &&
+  d.id == id;
+}
+
+match /saved_routes/{savedId} {
+  allow get: if isSignedIn() && (
+  (resource != null && resource.data.uid == request.auth.uid) ||
+  (resource == null && isSafeUidRegex(request.auth.uid) && savedId.matches("^" + request.auth.uid + "_.*"))
+);
+allow list: if isDocOwner();
+allow create, update: if isValidSavedRoute(request.resource.data, savedId) && ((resource == null && isSignedIn() && request.resource.data.uid == request.auth.uid) || (resource != null && isDocOwner() && unchanged(['id','uid','originStationId','destinationStationId','createdAt'])));
+allow delete: if isDocOwner();
+}
+
+// ---------- App 03: SikaSense (3 collections — Zero-Admin-Access Private) ----------
+function isValidIncome03(d, id) {
+  return hasOnly(d, ['id', 'uid', 'sourceName', 'categoryId', 'amountPesewas', 'channel', 'monthKey', 'businessDate', 'note', 'archived', 'createdAt', 'updatedAt']) && hasReq(d, ['id', 'uid', 'sourceName', 'categoryId', 'amountPesewas', 'channel', 'monthKey', 'businessDate', 'note', 'archived', 'createdAt']) &&
+  d.id == id && isStr(d.uid, 1, 128) && posPesewas(d.amountPesewas) &&
+  d.channel in ['MOMO', 'BANK', 'CASH'] && isMonthKey(d.monthKey) &&
+  isYmd(d.businessDate) && d.archived is bool;
+}
+
+match /incomes/{incomeId} {
+  allow read: if isDocOwner() && !isAdmin();
+  allow create, update: if isValidIncome03(request.resource.data, incomeId) && !isAdmin() && ((resource == null && isOwner(request.resource.data.uid)) || (resource != null && isDocOwner() && unchanged(['id','uid','createdAt'])));
+  allow delete: if false;
+}
+
+function isValidRecurringItem(d, id) {
+  return exact(d, ['id', 'uid', 'title', 'kind', 'categoryId', 'amountPesewas', 'frequency', 'nextRunDate', 'active', 'createdAt', 'updatedAt']) &&
+  d.id == id && isStr(d.uid, 1, 128) &&
+  d.kind in ['INCOME', 'EXPENSE'] &&
+  posPesewas(d.amountPesewas) && d.frequency in ['WEEKLY', 'MONTHLY'] &&
+  isYmd(d.nextRunDate) && d.active is bool;
+}
+
+match /recurring_items/{itemId} {
+  allow read: if isDocOwner() && !isAdmin();
+  allow create, update: if isValidRecurringItem(request.resource.data, itemId) && !isAdmin() && ((resource == null && isOwner(request.resource.data.uid)) || (resource != null && isDocOwner() && unchanged(['id','uid','createdAt'])));
+  allow delete: if false;
+}
+match /platform_settings/{docId} {
+  allow read: if isSignedIn();
+  allow create, update: if isAdmin() && request.resource.data.size() <= 8 &&
+  request.resource.data.id == docId && request.resource.data.updatedByUid == request.auth.uid &&
+  (resource == null || unchanged(['id']));
+  allow delete: if false;
+}
+
+// ---------- App 04: RentRight GH (7 collections — Tri-Party Privacy) ----------
+
+match /properties/{propertyId} {
+  allow read: if (resource.data.isPublicListing == true && resource.data.moderationStatus == 'APPROVED') || (isSignedIn() && (resource.data.ownerUid == request.auth.uid || resource.data.get('managerUid', '') == request.auth.uid || isStaff()));
+  allow create, update: if isSignedIn() && request.resource.data.size() <= 14 && optId(request.resource.data, propertyId, 128) && posPesewas(request.resource.data.monthlyAskPesewas) && request.resource.data.isPublicListing is bool && request.resource.data.moderationStatus in ['APPROVED', 'PENDING', 'ARCHIVED'] && ((resource == null && request.resource.data.ownerUid == request.auth.uid) || (resource != null && unchanged(['id', 'ownerUid', 'createdAt']) && (resource.data.ownerUid == request.auth.uid || (resource.data.get('managerUid', '') == request.auth.uid && unchanged(['managerUid'])) || (isStaff() && onlyChanged(['moderationStatus', 'isPublicListing', 'updatedAt'])))));
+  allow delete: if false;
+}
+
+match /tenancies/{tenancyId} {
+  allow read: if isTenancyParty(resource.data);
+  allow create, update: if isTenancyParty(request.resource.data) && request.resource.data.size() <= 19 && optId(request.resource.data, tenancyId, 128) && posPesewas(request.resource.data.agreedMonthlyRentPesewas) && nnPesewas(request.resource.data.securityDepositPesewas) && request.resource.data.status in ['ACTIVE', 'ENDED'] && ((resource == null && (request.auth.uid == request.resource.data.landlordUid || (request.resource.data.managerUid is string && request.resource.data.managerUid.size() > 0 && request.auth.uid == request.resource.data.managerUid))) || (resource != null && isTenancyParty(resource.data) && unchanged(['id', 'propertyId', 'landlordUid', 'tenantUid', 'startDate', 'agreedMonthlyRentPesewas', 'createdAt']) && (request.auth.uid == resource.data.landlordUid || unchanged(['managerUid']))));
+  allow delete: if false;
+}
+
+function isValidRentPayment(d, id) {
+  return hasOnly(d, ['id', 'tenancyId', 'landlordUid', 'tenantUid', 'managerUid', 'amountPesewas', 'paymentDate', 'channel', 'receiptReference', 'recordedByUid', 'verifiedByCounterparty', 'note', 'createdAt', 'updatedAt']) && hasReq(d, ['tenancyId', 'landlordUid', 'tenantUid', 'managerUid', 'amountPesewas', 'paymentDate', 'channel', 'receiptReference', 'recordedByUid', 'verifiedByCounterparty', 'note', 'createdAt']) &&
+  optId(d, id, 128) && isStr(d.landlordUid, 1, 128) &&
+  isStr(d.tenantUid, 1, 128) && isStr(d.managerUid, 0, 128) && posPesewas(d.amountPesewas) &&
+  isYmd(d.paymentDate) && d.channel in ['MOMO', 'BANK_TRANSFER', 'CASH'] && isStr(d.recordedByUid, 1, 128) &&
+  d.verifiedByCounterparty is bool;
+}
+
+match /rent_payments/{paymentId} {
+  allow read: if isTenancyParty(resource.data);
+  allow create, update: if isValidRentPayment(request.resource.data, paymentId) && ((resource == null && isTenancyParty(request.resource.data) && request.resource.data.recordedByUid == request.auth.uid && matchesParentTenancy(request.resource.data)) || (resource != null && isTenancyParty(resource.data) && unchanged(['id','tenancyId','landlordUid','tenantUid','managerUid','amountPesewas','paymentDate','channel','receiptReference','recordedByUid','createdAt'])));
+  allow delete: if false;
+}
+
+match /maintenance_requests/{requestId} {
+  allow read: if isTenancyParty(resource.data);
+  allow create, update: if request.resource.data.size() <= 19 && optId(request.resource.data, requestId, 128) && nnPesewas(request.resource.data.estimatedCostPesewas) && request.resource.data.status in ['OPEN', 'ACKNOWLEDGED', 'IN_PROGRESS', 'RESOLVED', 'CLOSED'] && ((resource == null && isTenancyParty(request.resource.data) && request.resource.data.createdByUid == request.auth.uid && matchesParentTenancy(request.resource.data)) || (resource != null && isTenancyParty(resource.data) && unchanged(['id', 'tenancyId', 'landlordUid', 'tenantUid', 'managerUid', 'createdByUid', 'createdAt'])));
+  allow delete: if false;
+}
+
+match /rent_reminders/{reminderId} {
+  allow read: if isTenancyParty(resource.data);
+  allow create, update: if request.resource.data.size() <= 11 && optId(request.resource.data, reminderId, 128) && request.resource.data.triggerDaysBeforeExpiry is int && request.resource.data.triggerDaysBeforeExpiry >= 7 && request.resource.data.triggerDaysBeforeExpiry <= 180 && ((resource == null && isTenancyParty(request.resource.data) && matchesParentTenancy(request.resource.data)) || (resource != null && isTenancyParty(resource.data) && unchanged(['id', 'tenancyId', 'landlordUid', 'tenantUid', 'managerUid', 'createdAt'])));
+  allow delete: if false;
+}
+match /informational_guides/{guideId} {
+  allow read: if true;
+  allow create, update: if isStaff() && request.resource.data.size() <= 10 &&
+  optId(request.resource.data, guideId, 128) &&
+  request.resource.data.isLegalAdvice == false &&
+  (resource == null || unchanged(['id', 'createdAt']));
+  allow delete: if false;
+}
+
+function isValidModLog(d, id) {
+  return hasOnly(d, ['id', 'actorUid', 'targetType', 'targetId', 'action', 'reason', 'createdAt']) && hasReq(d, ['actorUid', 'targetType', 'targetId', 'action', 'reason', 'createdAt']) &&
+  optId(d, id, 128) && isStr(d.actorUid, 1, 128) && d.targetType in ['PROPERTY', 'GUIDE'];
+}
+
+match /moderation_logs/{logId} {
+  allow read: if isStaff();
+  allow create: if isStaff() && request.resource.data.actorUid == request.auth.uid &&
+  isValidModLog(request.resource.data, logId);
+  allow update, delete: if false;
+}
+
+// ---------- App 05: QueueGH (4 collections) ----------
+match /institutions/{institutionId} {
+  allow read: if true;
+  allow create, update: if isStaff() && request.resource.data.size() <= 12 &&
+  optId(request.resource.data, institutionId, 128) &&
+  request.resource.data.standardFeeNotePesewas is int &&
+  request.resource.data.standardFeeNotePesewas >= 0 &&
+  (resource == null || unchanged(['id', 'createdAt']));
+  allow delete: if false;
+}
+match /historical_wait_times/{patternId} {
+  allow read: if true;
+  allow create, update: if isStaff() && request.resource.data.size() <= 10 &&
+  optId(request.resource.data, patternId, 128) &&
+  request.resource.data.typicalWaitMinutes is int &&
+  request.resource.data.typicalWaitMinutes >= 0 &&
+  request.resource.data.typicalWaitMinutes <= 480 &&
+  (resource == null || unchanged(['id', 'locationId', 'createdAt']));
+  allow delete: if false;
+}
+
+match /queue_reports/{reportId} {
+  allow read: if true;
+  allow create, update: if request.resource.data.size() <= 15 && optId(request.resource.data, reportId, 400) && request.resource.data.isUnofficialCommunityReport == true && request.resource.data.observedWaitMinutes is int && request.resource.data.observedWaitMinutes >= 0 && request.resource.data.observedWaitMinutes <= 480 && request.resource.data.moderationStatus in ['ACTIVE', 'FLAGGED', 'ARCHIVED'] && ((resource == null && isSignedIn() && request.resource.data.reporterUid == request.auth.uid && request.resource.data.moderationStatus == 'ACTIVE' && request.resource.data.cooldownBucket is int && request.resource.data.cooldownBucket > 0 && reportId == request.resource.data.reporterUid + '_' + request.resource.data.locationId + '_' + string(request.resource.data.cooldownBucket)) || (resource != null && isStaff() && unchanged(['id', 'locationId', 'institutionId', 'reporterUid', 'reporterHandle', 'queueLevel', 'observedWaitMinutes', 'peopleAheadEstimate', 'serviceDesk', 'isUnofficialCommunityReport', 'cooldownBucket', 'createdAt'])));
+  allow delete: if false;
+}
+
+function isValidFavourite(d, id) {
+  return hasOnly(d, ['id', 'uid', 'locationId', 'createdAt']) && hasReq(d, ['uid', 'locationId', 'createdAt']) && optId(d, id, 300) &&
+  isStr(d.uid, 1, 128) &&
+  id == d.uid + '_' + d.locationId;
+}
+
+match /favourites/{favId} {
+  allow get: if isSignedIn() && (
+  (resource != null && resource.data.uid == request.auth.uid) ||
+  (resource == null && isSafeUidRegex(request.auth.uid) && favId.matches("^" + request.auth.uid + "_.*"))
+);
+allow list: if isDocOwner();
+allow create: if isSignedIn() && request.resource.data.uid == request.auth.uid &&
+isValidFavourite(request.resource.data, favId);
+allow update: if false;
+allow delete: if isDocOwner();
+}
+
+// ---------- App 06: MedFind Ghana (7 collections) ----------
+match /medicines/{medicineId} {
+  allow read: if true;
+  allow create, update: if isStaff() && request.resource.data.size() <= 12 &&
+  optId(request.resource.data, medicineId, 128) &&
+  (resource == null || unchanged(['id', 'createdAt']));
+  allow delete: if false;
+}
+match /medicine_aliases/{aliasId} {
+  allow read: if true;
+  allow create, update: if isStaff() && request.resource.data.size() <= 8 &&
+  optId(request.resource.data, aliasId, 128) &&
+  (resource == null || unchanged(['id', 'medicineId', 'createdAt']));
+  allow delete: if false;
+}
+match /pharmacies/{pharmacyId} {
+  allow read: if true;
+  allow create, update: if isStaff() && request.resource.data.size() <= 14 &&
+  optId(request.resource.data, pharmacyId, 128) &&
+  (resource == null || unchanged(['id', 'createdAt']));
+  allow delete: if false;
+}
+
+function isValidPharmacyUser(d, id) {
+  return hasOnly(d, ['id', 'uid', 'pharmacyId', 'staffTitle', 'isActive', 'assignedAt', 'updatedAt']) && hasReq(d, ['uid', 'pharmacyId', 'staffTitle', 'isActive', 'assignedAt']) &&
+  optId(d, id, 300) && isStr(d.uid, 1, 128) && isStr(d.pharmacyId, 1, 128) &&
+  id == d.uid + '_' + d.pharmacyId &&
+  d.isActive is bool;
+}
+
+match /pharmacy_users/{membershipId} {
+  allow get: if isSignedIn() && (
+  isStaff() || (resource != null && resource.data.uid == request.auth.uid) ||
+  (resource == null && isSafeUidRegex(request.auth.uid) && membershipId.matches("^" + request.auth.uid + "_.*"))
+);
+allow list: if isSignedIn() && (isStaff() || resource.data.uid == request.auth.uid);
+allow create, update: if isValidPharmacyUser(request.resource.data, membershipId) && isStaff() && (resource == null || unchanged(['id','uid','pharmacyId','assignedAt']));
+allow delete: if false;
+}
+
+match /inventory/{inventoryId} {
+  allow read: if true;
+  allow create, update: if request.resource.data.size() <= 10 && optId(request.resource.data, inventoryId, 300) && inventoryId == request.resource.data.pharmacyId + '_' + request.resource.data.medicineId && request.resource.data.updatedByUid == request.auth.uid && request.resource.data.reportedStatus in ['IN_STOCK', 'OUT_OF_STOCK'] && isPharmacyOperator(request.resource.data.pharmacyId) && (resource == null || (isPharmacyOperator(resource.data.pharmacyId) && unchanged(['id', 'pharmacyId', 'medicineId', 'createdAt'])));
+  allow delete: if false;
+}
+
+function isValidAvailUpdate(d, id) {
+  return hasOnly(d, ['id', 'pharmacyId', 'medicineId', 'reportedStatus', 'indicativePricePesewas', 'priceDate', 'actorUid', 'createdAt', 'packUnitLabel']) && hasReq(d, ['pharmacyId', 'medicineId', 'reportedStatus', 'indicativePricePesewas', 'priceDate', 'actorUid', 'createdAt']) &&
+  optId(d, id, 128) && isStr(d.pharmacyId, 1, 128) && isStr(d.medicineId, 1, 128) &&
+  d.reportedStatus in ['IN_STOCK', 'OUT_OF_STOCK'] &&
+  d.indicativePricePesewas is int && d.indicativePricePesewas > 0 &&
+  d.indicativePricePesewas <= 1000000000 && isYmd(d.priceDate) &&
+  isStr(d.actorUid, 1, 128);
+}
+
+match /availability_updates/{updateId} {
+  allow read: if isStaff() || isPharmacyOperator(resource.data.pharmacyId);
+  allow create: if isPharmacyOperator(request.resource.data.pharmacyId) &&
+  request.resource.data.actorUid == request.auth.uid &&
+  isValidAvailUpdate(request.resource.data, updateId);
+  allow update, delete: if false;
+}
+
+function isValidSavedMed(d, id) {
+  return hasOnly(d, ['id', 'uid', 'medicineId', 'createdAt']) && hasReq(d, ['uid', 'medicineId', 'createdAt']) && optId(d, id, 300) &&
+  isStr(d.uid, 1, 128) && isStr(d.medicineId, 1, 128) &&
+  id == d.uid + '_' + d.medicineId;
+}
+
+match /saved_medicines/{savedId} {
+  allow get: if isSignedIn() && (
+  (resource != null && resource.data.uid == request.auth.uid) ||
+  (resource == null && isSafeUidRegex(request.auth.uid) && savedId.matches("^" + request.auth.uid + "_.*"))
+);
+allow list: if isDocOwner();
+allow create: if isSignedIn() && request.resource.data.uid == request.auth.uid &&
+isValidSavedMed(request.resource.data, savedId);
+allow update: if false;
+allow delete: if isDocOwner();
+}
+
+// ---------- App 07: FixMyArea Ghana (3 collections) ----------
+match /agencies/{agencyId} {
+  allow read: if true;
+  allow create, update: if isStaff() && request.resource.data.size() <= 10 &&
+  optId(request.resource.data, agencyId, 128) &&
+  (resource == null || unchanged(['id', 'createdAt']));
+  allow delete: if false;
+}
+
+function isValidSupportVote(d, id) {
+  return hasOnly(d, ['id', 'reportId', 'uid', 'createdAt']) && hasReq(d, ['reportId', 'uid', 'createdAt']) && optId(d, id, 300) &&
+  isStr(d.reportId, 1, 128) && isStr(d.uid, 1, 128) &&
+  id == d.reportId + '_' + d.uid;
+}
+
+match /support_votes/{voteId} {
+  allow read: if true;
+  allow create: if isSignedIn() && request.resource.data.uid == request.auth.uid &&
+  isValidSupportVote(request.resource.data, voteId);
+  allow update: if false;
+  allow delete: if isDocOwner();
+}
+
+function isValidStatusUpdate(d, id) {
+  return hasOnly(d, ['id', 'reportId', 'previousStatus', 'nextStatus', 'actorUid', 'actorRoleTitle', 'publicNote', 'createdAt']) && hasReq(d, ['reportId', 'previousStatus', 'nextStatus', 'actorUid', 'actorRoleTitle', 'publicNote', 'createdAt']) &&
+  optId(d, id, 128) && isStr(d.reportId, 1, 128) &&
+  d.previousStatus in ['SUBMITTED', 'UNDER_REVIEW', 'ASSIGNED', 'IN_PROGRESS', 'RESOLVED', 'DUPLICATE'] &&
+  d.nextStatus in ['SUBMITTED', 'UNDER_REVIEW', 'ASSIGNED', 'IN_PROGRESS', 'RESOLVED', 'DUPLICATE'] &&
+  isStr(d.actorUid, 1, 128);
+}
+
+match /status_updates/{updateId} {
+  allow read: if true;
+  allow create: if isFixMyAreaOfficial() && request.resource.data.actorUid == request.auth.uid &&
+  isValidStatusUpdate(request.resource.data, updateId);
+  allow update, delete: if false;
+}
+
+// ---------- App 08: GovGuide GH (6 collections) ----------
+
+function canWriteService(d) {
+  return (d.isPublished == false && isGovStaff()) ||
+  (d.isPublished == true && isGovReviewerOrAdmin() &&
+  d.verificationStatus == 'VERIFIED' &&
+  d.sourceCitation.trim().size() >= 5 && isYmd(d.lastVerifiedDate));
+}
+
+match /services/{serviceId} {
+  allow read: if isGovStaff() || (resource.data.isPublished == true && resource.data.verificationStatus == 'VERIFIED');
+  allow create, update: if request.resource.data.size() <= 15 && optId(request.resource.data, serviceId, 128) && request.resource.data.verificationStatus in ['VERIFIED', 'NOT_YET_VERIFIED'] && canWriteService(request.resource.data) && (resource == null || unchanged(['id', 'createdAt']));
+  allow delete: if false;
+}
+match /service_fees/{feeId} {
+  allow read: if true;
+  allow create, update: if isGovReviewerOrAdmin() && request.resource.data.size() <= 12 &&
+  optId(request.resource.data, feeId, 128) &&
+  request.resource.data.feePesewas is int && request.resource.data.feePesewas >= 0 &&
+  request.resource.data.isFeeVerified is bool &&
+  (resource == null || unchanged(['id', 'serviceId', 'createdAt']));
+  allow delete: if false;
+}
+match /service_offices/{officeId} {
+  allow read: if true;
+  allow create, update: if isGovReviewerOrAdmin() && request.resource.data.size() <= 12 &&
+  optId(request.resource.data, officeId, 128) &&
+  request.resource.data.isOfficeVerified is bool &&
+  (resource == null || unchanged(['id', 'serviceId', 'createdAt']));
+  allow delete: if false;
+}
+
+function isValidSavedChecklist(d, id) {
+  return hasOnly(d, ['id', 'uid', 'serviceId', 'completedItems', 'updatedAt', 'createdAt']) && hasReq(d, ['uid', 'serviceId', 'completedItems', 'updatedAt']) && optId(d, id, 300) &&
+  isStr(d.uid, 1, 128) && isStr(d.serviceId, 1, 128) && id == d.uid + '_' + d.serviceId &&
+  isStrList(d.completedItems, 0, 100, 300);
+}
+
+match /saved_checklists/{checklistId} {
+  allow get: if isSignedIn() && (
+  (resource != null && resource.data.uid == request.auth.uid) ||
+  (resource == null && isSafeUidRegex(request.auth.uid) && checklistId.matches("^" + request.auth.uid + "_.*"))
+);
+allow list: if isDocOwner();
+allow create, update: if isValidSavedChecklist(request.resource.data, checklistId) && ((resource == null && isSignedIn() && request.resource.data.uid == request.auth.uid) || (resource != null && isDocOwner() && unchanged(['id','uid','serviceId','createdAt'])));
+allow delete: if isDocOwner();
+}
+
+match /change_suggestions/{suggestionId} {
+  allow read: if isGovStaff() || (isSignedIn() && resource.data.submitterUid == request.auth.uid);
+  allow create, update: if request.resource.data.size() <= 9 && optId(request.resource.data, suggestionId, 128) && request.resource.data.status in ['OPEN', 'REVIEWED', 'ARCHIVED'] && ((resource == null && isSignedIn() && request.resource.data.submitterUid == request.auth.uid && request.resource.data.status == 'OPEN') || (resource != null && isGovStaff() && unchanged(['id', 'serviceId', 'submitterUid', 'note', 'officialReferenceUrl', 'createdAt'])));
+  allow delete: if false;
+}
+
+function isValidVerificationLog(d, id) {
+  return hasOnly(d, ['id', 'actorUid', 'serviceId', 'action', 'sourceCitation', 'verifiedDate', 'createdAt']) && hasReq(d, ['actorUid', 'serviceId', 'action', 'sourceCitation', 'verifiedDate', 'createdAt']) &&
+  optId(d, id, 128) && isStr(d.actorUid, 1, 128) && isStr(d.serviceId, 1, 128) && isStr(d.sourceCitation, 1, 500) &&
+  (isYmd(d.verifiedDate) || isTime(d.verifiedDate));
+}
+
+match /verification_logs/{logId} {
+  allow read: if true;
+  allow create: if isGovReviewerOrAdmin() && request.resource.data.actorUid == request.auth.uid &&
+  isValidVerificationLog(request.resource.data, logId);
+  allow update, delete: if false;
+}
+
+// ---------- App 09: JobBridge Ghana (9 collections) ----------
+// STRICT Act 843 Privacy: ONLY candidateUid may read/write cv_records (even admins denied!)
+function isValidCvRecord(d, candidateUid) {
+  return exact(d, ['candidateUid', 'rawCvText', 'extractedSkills', 'targetRole', 'updatedAt']) &&
+  d.candidateUid == candidateUid &&
+  isStrList(d.extractedSkills, 0, 100, 150);
+}
+
+match /cv_records/{candidateUid} {
+  allow read, delete: if isOwner(candidateUid);
+  allow create, update: if isOwner(candidateUid) && isValidCvRecord(request.resource.data, candidateUid);
+}
+
+match /candidate_profiles/{uid} {
+  allow read: if isSignedIn();
+  allow create, update: if isOwner(uid) && request.resource.data.size() <= 10 && request.resource.data.uid == uid;
+  allow delete: if false;
+}
+
+match /employers/{employerId} {
+  allow read: if true;
+  allow create, update: if isSignedIn() && request.resource.data.size() <= 12 && request.resource.data.id == employerId && request.resource.data.verificationStatus in ['pending', 'verified', 'suspended'] && ((resource == null && request.resource.data.ownerUid == request.auth.uid && request.resource.data.verificationStatus == 'pending' && request.resource.data.get('verifiedAt', null) == null) || (resource != null && unchanged(['id', 'ownerUid']) && ((resource.data.ownerUid == request.auth.uid && unchanged(['verificationStatus', 'verifiedAt'])) || (isStaff() && onlyChanged(['verificationStatus', 'verifiedAt', 'updatedAt'])))));
+  allow delete: if false;
+}
+
+function isValidEmployerUser(d, id) {
+  return exact(d, ['id', 'employerId', 'uid', 'memberRole', 'createdAt']) &&
+  d.id == id && isStr(d.employerId, 1, 128) && isStr(d.uid, 1, 128) &&
+  d.memberRole in ['owner', 'recruiter'];
+}
+
+match /employer_users/{memberId} {
+  allow get: if isSignedIn() && (
+  isStaff() || (resource == null && isSafeUidRegex(request.auth.uid) && memberId.matches("^.*_" + request.auth.uid + "$")) ||
+  (resource != null && (resource.data.uid == request.auth.uid || isEmployerOwner(resource.data.employerId)))
+);
+allow list: if isSignedIn() && (isStaff() || resource.data.uid == request.auth.uid || isEmployerOwner(resource.data.employerId));
+allow create, update: if isValidEmployerUser(request.resource.data, memberId) && isSignedIn() && ((resource == null && request.resource.data.uid == request.auth.uid && isEmployerOwner(request.resource.data.employerId)) || (resource != null && unchanged(['id','employerId','uid','createdAt']) && (isEmployerOwner(resource.data.employerId) || isStaff())));
+allow delete: if false;
+}
+
+function isValidJobVerification(d) {
+  let verifiedInDb = isEmployerVerifiedInDb(d.employerId);
+  return (!d.employerVerified || verifiedInDb) &&
+  (d.status != 'published' || (verifiedInDb && d.employerVerified == true));
+}
+
+match /jobs/{jobId} {
+  allow read: if (resource.data.status == 'published' && resource.data.employerVerified == true) || (isSignedIn() && (resource.data.postedByUid == request.auth.uid || isEmployerOwner(resource.data.employerId) || isStaff()));
+  allow create, update: if isSignedIn() && request.resource.data.size() <= 18 && request.resource.data.id == jobId && request.resource.data.salaryMinPesewas is int && request.resource.data.salaryMinPesewas > 0 && request.resource.data.salaryMaxPesewas is int && request.resource.data.salaryMaxPesewas >= request.resource.data.salaryMinPesewas && request.resource.data.salaryMaxPesewas <= 50000000 && isValidJobVerification(request.resource.data) && ((resource == null && ((isEmployerOwner(request.resource.data.employerId) && request.resource.data.postedByUid == request.auth.uid) || isStaff())) || (resource != null && unchanged(['id', 'employerId', 'postedByUid', 'createdAt']) && ((isEmployerOwner(resource.data.employerId) && request.resource.data.postedByUid == request.auth.uid) || isStaff())));
+  allow delete: if false;
+}
+
+match /applications/{appId} {
+  allow get: if isSignedIn() && (isStaff() || (resource == null && isSafeUidRegex(request.auth.uid) && appId.matches("^" + request.auth.uid + "_.*")) || (resource != null && (resource.data.candidateUid == request.auth.uid || isEmployerOwner(resource.data.employerId))));
+  allow list: if isSignedIn() && (isStaff() || resource.data.candidateUid == request.auth.uid || isEmployerOwner(resource.data.employerId));
+  allow create, update: if isSignedIn() && request.resource.data.size() <= 14 && request.resource.data.id == appId && request.resource.data.status in ['applied', 'shortlisted', 'interviewing', 'offered', 'rejected', 'withdrawn'] && ((resource == null && appId == request.auth.uid + '_' + request.resource.data.jobId && request.resource.data.candidateUid == request.auth.uid && request.resource.data.status == 'applied') || (resource != null && unchanged(['id', 'jobId', 'jobTitle', 'employerId', 'employerName', 'candidateUid', 'candidateName', 'coverNote', 'matchedSkillsCount', 'createdAt']) && ((resource.data.candidateUid == request.auth.uid && request.resource.data.status == 'withdrawn') || isEmployerOwner(resource.data.employerId) || isStaff())));
+  allow delete: if false;
+}
+
+function isValidSavedJob(d, id) {
+  return exact(d, ['id', 'uid', 'jobId', 'savedAt']) &&
+  d.id == id && isStr(d.uid, 1, 128) && isStr(d.jobId, 1, 128) &&
+  id == d.uid + '_' + d.jobId;
+}
+
+match /saved_jobs/{savedId} {
+  allow get: if isSignedIn() && (
+  (resource == null && isSafeUidRegex(request.auth.uid) && savedId.matches("^" + request.auth.uid + "_.*")) ||
+  (resource != null && resource.data.uid == request.auth.uid)
+);
+allow list: if isDocOwner();
+allow create: if isSignedIn() && request.resource.data.uid == request.auth.uid &&
+isValidSavedJob(request.resource.data, savedId);
+allow update: if false;
+allow delete: if isDocOwner();
+}
+match /skills/{skillId} {
+  allow read: if true;
+  allow create, update: if isStaff() && request.resource.data.size() <= 5 &&
+  request.resource.data.id == skillId;
+  allow delete: if isStaff();
+}
+
+match /fraud_reports/{reportId} {
+  allow read: if isSignedIn() && (resource.data.reporterUid == request.auth.uid || isStaff());
+  allow create, update: if isSignedIn() && request.resource.data.size() <= 13 && request.resource.data.id == reportId && request.resource.data.demandedFeePesewas is int && request.resource.data.demandedFeePesewas >= 0 && ((resource == null && request.resource.data.reporterUid == request.auth.uid && request.resource.data.status == 'pending_review' && request.resource.data.get('moderatorNote', null) == null) || (resource != null && isStaff() && unchanged(['id', 'reporterUid', 'employerId', 'employerName', 'jobId', 'reasonCategory', 'details', 'demandedFeePesewas', 'createdAt'])));
+  allow delete: if false;
+}
+
+// ---------- App 10: PriceCheck GH (3 collections) ----------
+
+match /merchants/{merchantId} {
+  allow read: if true;
+  allow create, update: if isSignedIn() && request.resource.data.size() <= 8 && request.resource.data.id == merchantId && request.resource.data.verificationStatus in ['pending', 'verified', 'suspended'] && ((resource == null && request.resource.data.ownerUid == request.auth.uid && request.resource.data.verificationStatus == 'pending') || (resource != null && unchanged(['id', 'ownerUid']) && ((resource.data.ownerUid == request.auth.uid && onlyChanged(['businessName', 'city', 'phone', 'updatedAt'])) || (isStaff() && onlyChanged(['verificationStatus', 'updatedAt'])))));
+  allow delete: if false;
+}
+
+match /shops/{shopId} {
+  allow read: if true;
+  allow create, update: if isSignedIn() && request.resource.data.size() <= 7 && request.resource.data.id == shopId && ((resource == null && exists(/databases/$(database)/documents/merchants/$(request.resource.data.merchantId)) && (isMerchantOwner(request.resource.data.merchantId) || isStaff())) || (resource != null && unchanged(['id', 'merchantId']) && (isMerchantOwner(resource.data.merchantId) || isStaff())));
+  allow delete: if false;
+}
+
+match /price_reports/{reportId} {
+  allow get: if isSignedIn() && ((resource == null && isSafeUidRegex(request.auth.uid) && reportId.matches("^" + request.auth.uid + "_.*")) || (resource != null && resource.data.reporterUid == request.auth.uid) || isStaff());
+  allow list: if isSignedIn() && (resource.data.reporterUid == request.auth.uid || isStaff());
+  allow create, update: if isSignedIn() && request.resource.data.size() <= 10 && request.resource.data.id == reportId && ((resource == null && request.resource.data.reporterUid == request.auth.uid && reportId == request.auth.uid + '_' + request.resource.data.priceId && request.resource.data.status == 'open' && exists(/databases/$(database)/documents/prices/$(request.resource.data.priceId))) || (resource != null && isStaff() && onlyChanged(['status', 'updatedAt']) && resource.data.status == 'open' && request.resource.data.status in ['upheld_archived', 'dismissed']));
+  allow delete: if false;
+}
+// Section 4: App-Specific Collections (Apps 11–20)
+
+// ---------- App 11: ArtisanGH (6 collections) ----------
+match /service_categories/{id} {
+  allow read: if true;
+  allow create, update: if isAdmin() && request.resource.data.size() <= 5 &&
+  request.resource.data.id == id && (resource == null || onlyChanged(['name', 'active']));
+  allow delete: if false;
+}
+
+match /professionals/{id} {
+  allow read: if true;
+  allow create, update: if request.resource.data.size() <= 11 && request.resource.data.id == id && request.resource.data.verificationStatus in ['unverified', 'pending', 'verified', 'suspended'] && ((resource == null && isProUser() && request.auth.uid == id && request.resource.data.ownerUid == request.auth.uid && request.resource.data.verificationStatus == 'unverified') || (resource != null && ((isProUser() && resource.data.ownerUid == request.auth.uid && resource.data.verificationStatus != 'suspended' && onlyChanged(['businessName', 'bio', 'categoryIds', 'areas', 'phone', 'verificationStatus', 'updatedAt']) && (unchanged(['verificationStatus']) || (resource.data.verificationStatus == 'unverified' && request.resource.data.verificationStatus == 'pending'))) || (isStaff() && onlyChanged(['verificationStatus', 'updatedAt'])))));
+  allow delete: if false;
+}
+
+match /quotes/{id} {
+  allow read: if isSignedIn() && (resource.data.customerUid == request.auth.uid || resource.data.professionalId == request.auth.uid || isStaff());
+  allow create, update: if request.resource.data.size() <= 12 && request.resource.data.id == id && (!('amountPesewas' in request.resource.data) || (request.resource.data.amountPesewas is int && request.resource.data.amountPesewas > 0 && request.resource.data.amountPesewas <= 100000000)) && ((resource == null && isCustomerUser() && request.resource.data.customerUid == request.auth.uid && request.resource.data.status == 'requested' && !('amountPesewas' in request.resource.data) && exists(/databases/$(database)/documents/professionals/$(request.resource.data.professionalId))) || (resource != null && ((isProUser() && resource.data.professionalId == request.auth.uid && resource.data.status == 'requested' && request.resource.data.status == 'quoted' && onlyChanged(['status', 'amountPesewas', 'note', 'updatedAt']) && 'amountPesewas' in request.resource.data) || (isCustomerUser() && resource.data.customerUid == request.auth.uid && resource.data.status == 'quoted' && request.resource.data.status in ['accepted', 'declined'] && onlyChanged(['status', 'updatedAt'])))));
+  allow delete: if false;
+}
+
+match /bookings/{id} {
+  allow read: if isSignedIn() && (resource.data.customerUid == request.auth.uid || resource.data.professionalId == request.auth.uid || isStaff());
+  allow create, update: if request.resource.data.size() <= 10 && request.resource.data.id == id && request.resource.data.quoteId == id && request.resource.data.agreedPesewas is int && request.resource.data.agreedPesewas > 0 && ((resource == null && isCustomerUser() && request.resource.data.customerUid == request.auth.uid && request.resource.data.status == 'booked' && exists(/databases/$(database)/documents/quotes/$(id)) && get(/databases/$(database)/documents/quotes/$(id)).data.status == 'accepted' && request.resource.data.agreedPesewas == get(/databases/$(database)/documents/quotes/$(id)).data.amountPesewas) || (resource != null && ((isProUser() && resource.data.professionalId == request.auth.uid && onlyChanged(['status', 'updatedAt']) && ((resource.data.status == 'booked' && request.resource.data.status in ['in_progress', 'cancelled']) || (resource.data.status == 'in_progress' && request.resource.data.status == 'completed_by_pro'))) || (isCustomerUser() && resource.data.customerUid == request.auth.uid && ((resource.data.status == 'booked' && request.resource.data.status == 'cancelled' && onlyChanged(['status', 'updatedAt'])) || (resource.data.status == 'completed_by_pro' && request.resource.data.status == 'confirmed' && onlyChanged(['status', 'updatedAt', 'confirmedAt'])))))));
+  allow delete: if false;
+}
+
+match /reviews/{id} {
+  allow read: if resource.data.status == 'visible' || (isSignedIn() && (resource.data.customerUid == request.auth.uid || isStaff()));
+  allow create, update: if request.resource.data.size() <= 9 && request.resource.data.id == id && request.resource.data.status in ['visible', 'hidden'] && ((resource == null && isCustomerUser() && request.resource.data.customerUid == request.auth.uid && request.resource.data.status == 'visible' && request.resource.data.stars is int && request.resource.data.stars >= 1 && request.resource.data.stars <= 5 && exists(/databases/$(database)/documents/bookings/$(id)) && get(/databases/$(database)/documents/bookings/$(id)).data.status == 'confirmed') || (resource != null && isStaff() && onlyChanged(['status'])));
+  allow delete: if false;
+}
+
+match /complaints/{id} {
+  allow read: if isSignedIn() && (resource.data.reporterUid == request.auth.uid || isStaff());
+  allow create, update: if request.resource.data.size() <= 9 && request.resource.data.id == id && ((resource == null && uOk() && request.resource.data.reporterUid == request.auth.uid && request.resource.data.status == 'open') || (resource != null && isStaff() && onlyChanged(['status', 'updatedAt']) && request.resource.data.status in ['resolved', 'dismissed']));
+  allow delete: if false;
+}
+
+// ---------- App 12: FarmLink Ghana (8 collections) ----------
+function isFarmUnit(v) { return v in ['kg', 'bag', 'crate', 'bunch', 'tonne', 'piece']; }
+match /crops/{id} {
+  allow read: if true;
+  allow create, update: if isAdmin() && request.resource.data.size() <= 6 &&
+  request.resource.data.id == id && (resource == null || onlyChanged(['name', 'defaultUnit', 'active']));
+  allow delete: if false;
+}
+match /price_sources/{id} {
+  allow read: if true;
+  allow create, update: if isAdmin() && request.resource.data.size() <= 6 &&
+  request.resource.data.id == id && (resource == null || onlyChanged(['name', 'active']));
+  allow delete: if false;
+}
+
+function isValidMarketPrice(d, id) {
+  return exact(d, ['id', 'cropId', 'region', 'market', 'unit', 'pricePesewas', 'sourceId', 'observedOn', 'createdBy', 'createdAt']) &&
+  d.id == id && isFarmUnit(d.unit) &&
+  d.pricePesewas is int && d.pricePesewas > 0 && d.pricePesewas <= 100000000 && isYmd(d.observedOn);
+}
+
+match /market_prices/{id} {
+  allow read: if true;
+  allow create: if isStaff() && request.resource.data.createdBy == request.auth.uid &&
+  exists(/databases/$(database)/documents/crops/$(request.resource.data.cropId)) &&
+  exists(/databases/$(database)/documents/price_sources/$(request.resource.data.sourceId)) &&
+  get(/databases/$(database)/documents/price_sources/$(request.resource.data.sourceId)).data.active == true &&
+  isValidMarketPrice(request.resource.data, id);
+  allow update, delete: if false;
+}
+
+match /farmers/{id} {
+  allow read: if true;
+  allow create, update: if request.resource.data.size() <= 11 && request.resource.data.id == id && request.resource.data.verificationStatus in ['unverified', 'pending', 'verified', 'suspended'] && ((resource == null && isFarmerUser() && request.auth.uid == id && request.resource.data.ownerUid == request.auth.uid && request.resource.data.verificationStatus == 'unverified') || (resource != null && ((isFarmerUser() && resource.data.ownerUid == request.auth.uid && resource.data.verificationStatus != 'suspended' && onlyChanged(['farmName', 'region', 'district', 'cropIds', 'bio', 'verificationStatus', 'updatedAt']) && (unchanged(['verificationStatus']) || (resource.data.verificationStatus == 'unverified' && request.resource.data.verificationStatus == 'pending'))) || (isStaff() && onlyChanged(['verificationStatus', 'updatedAt'])))));
+  allow delete: if false;
+}
+
+match /produce_listings/{id} {
+  allow read: if true;
+  allow create, update: if request.resource.data.size() <= 14 && request.resource.data.id == id && request.resource.data.quantity is int && request.resource.data.quantity > 0 && request.resource.data.askingPesewasPerUnit is int && request.resource.data.askingPesewasPerUnit > 0 && ((resource == null && isFarmerUser() && request.resource.data.farmerId == request.auth.uid && request.resource.data.status in ['draft', 'active'] && exists(/databases/$(database)/documents/farmers/$(request.auth.uid)) && get(/databases/$(database)/documents/farmers/$(request.auth.uid)).data.verificationStatus != 'suspended') || (resource != null && ((isFarmerUser() && resource.data.farmerId == request.auth.uid && resource.data.status in ['draft', 'active', 'reserved', 'expired'] && onlyChanged(['quantity', 'askingPesewasPerUnit', 'harvestDate', 'note', 'status', 'updatedAt'])) || (isStaff() && onlyChanged(['status', 'updatedAt'])))));
+  allow delete: if false;
+}
+
+match /enquiries/{id} {
+  allow read: if isSignedIn() && (resource.data.buyerUid == request.auth.uid || resource.data.farmerId == request.auth.uid || isStaff());
+  allow create, update: if request.resource.data.size() <= 12 && request.resource.data.id == id && ((resource == null && isBuyerUser() && request.resource.data.buyerUid == request.auth.uid && request.resource.data.status == 'open' && request.resource.data.quantityWanted is int && request.resource.data.quantityWanted > 0) || (resource != null && ((isFarmerUser() && resource.data.farmerId == request.auth.uid && resource.data.status == 'open' && request.resource.data.status == 'replied' && onlyChanged(['status', 'reply', 'repliedAt', 'updatedAt'])) || (uOk() && (resource.data.buyerUid == request.auth.uid || resource.data.farmerId == request.auth.uid) && resource.data.status in ['open', 'replied'] && request.resource.data.status == 'closed' && onlyChanged(['status', 'updatedAt'])))));
+  allow delete: if false;
+}
+
+function isValidSavedListing(d, id) {
+  return exact(d, ['id', 'buyerUid', 'listingId', 'createdAt']) &&
+  d.id == id && isStr(d.buyerUid, 1, 128) && isStr(d.listingId, 1, 128) &&
+  id == d.buyerUid + '_' + d.listingId;
+}
+
+match /saved_listings/{id} {
+  allow read: if isSignedIn() && resource.data.buyerUid == request.auth.uid;
+  allow create: if isBuyerUser() && request.resource.data.buyerUid == request.auth.uid &&
+  isValidSavedListing(request.resource.data, id);
+  allow update: if false;
+  allow delete: if isSignedIn() && resource.data.buyerUid == request.auth.uid;
+}
+
+// STRICT Act 843 Privacy: Farm records private to farmer ONLY (not even staff can read!)
+function isValidFarmRecord(d, id) {
+  return exact(d, ['id', 'ownerUid', 'recordType', 'cropId', 'date', 'amountPesewas', 'note', 'createdAt']) &&
+  d.id == id && isStr(d.ownerUid, 1, 128) &&
+  d.recordType in ['planting', 'input_cost', 'harvest', 'sale'] && isYmd(d.date) &&
+  d.amountPesewas is int && d.amountPesewas >= 0 && d.amountPesewas <= 100000000;
+}
+
+match /farm_records/{id} {
+  allow read, delete: if isDocOwnerField();
+  allow create: if isFarmerUser() && request.resource.data.ownerUid == request.auth.uid &&
+  isValidFarmRecord(request.resource.data, id);
+  allow update: if false;
+}
+
+// ---------- App 13: UtilityWatch GH (3 collections) ----------
+match /providers/{providerId} {
+  allow read: if true;
+  allow create, update: if isAdmin() && request.resource.data.size() <= 8 &&
+  request.resource.data.id == providerId;
+  allow delete: if isAdmin();
+}
+
+match /utility_reports/{reportId} {
+  allow get: if (resource == null && isSignedIn() && isSafeUidRegex(request.auth.uid) && reportId.matches("^" + request.auth.uid + "_.*")) || (resource != null && resource.data.status == 'active') || isStaff();
+  allow list: if resource.data.status == 'active' || isStaff();
+  allow create, update: if request.resource.data.size() <= 11 && request.resource.data.id == reportId && ((resource == null && isSignedIn() && request.resource.data.reporterUid == request.auth.uid && request.resource.data.status == 'active' && isCellId(request.resource.data.cellId)) || (resource != null && isStaff() && onlyChanged(['status']) && request.resource.data.status in ['active', 'hidden']));
+  allow delete: if false;
+}
+
+match /outage_clusters/{clusterKey} {
+  allow read: if isStaff();
+  allow create, update: if isStaff() && request.resource.data.size() <= 8 && request.resource.data.clusterKey == clusterKey && request.resource.data.reviewedByUid == request.auth.uid;
+  allow delete: if false;
+}
+
+// ---------- App 14: SchoolLink GH (12 collections — Act 843 3-Tier Child Isolation) ----------
+
+match /schools/{schoolId} {
+  allow read: if isSchoolMember(schoolId) || isAdmin();
+  allow create, update: if (isAdmin() || isSchoolAdmin(schoolId)) && request.resource.data.size() <= 10 && request.resource.data.id == schoolId && (resource == null || (unchanged(['id', 'createdAt']) && (isAdmin() || unchanged(['adminUid']))));
+  allow delete: if isAdmin();
+}
+
+function isValidSchoolMember(d, id) {
+  return exact(d, ['id', 'schoolId', 'uid', 'role', 'displayName', 'active', 'createdAt']) &&
+  d.id == id && isStr(d.uid, 1, 128) &&
+  id == d.schoolId + '_' + d.uid && d.role in ['school_admin', 'teacher', 'parent', 'student'] && d.active is bool;
+}
+
+match /school_members/{memberId} {
+  allow read: if isSchoolMember(resource.data.schoolId) || isOwner(resource.data.uid) || isAdmin();
+  allow create, update: if isValidSchoolMember(request.resource.data, memberId) && ((resource == null && (isSchoolAdmin(request.resource.data.schoolId) || isAdmin())) || (resource != null && (isSchoolAdmin(resource.data.schoolId) || isAdmin()) && unchanged(['id','schoolId','uid','createdAt'])));
+  allow delete: if isSchoolAdmin(resource.data.schoolId) || isAdmin();
+}
+
+match /teachers/{teacherId} {
+  allow read: if isSchoolMember(resource.data.schoolId) || isAdmin();
+  allow create, update: if request.resource.data.size() <= 6 && request.resource.data.id == teacherId && ((resource == null && (isSchoolAdmin(request.resource.data.schoolId) || isAdmin())) || (resource != null && (isSchoolAdmin(resource.data.schoolId) || isAdmin()) && unchanged(['id', 'schoolId', 'uid'])));
+  allow delete: if isSchoolAdmin(resource.data.schoolId) || isAdmin();
+}
+
+match /parents/{parentId} {
+  allow read: if isSchoolMember(resource.data.schoolId) || isAdmin();
+  allow create, update: if request.resource.data.size() <= 6 && request.resource.data.id == parentId && ((resource == null && (isSchoolAdmin(request.resource.data.schoolId) || isAdmin())) || (resource != null && (isSchoolAdmin(resource.data.schoolId) || isAdmin()) && unchanged(['id', 'schoolId', 'uid'])));
+  allow delete: if isSchoolAdmin(resource.data.schoolId) || isAdmin();
+}
+
+function isValidParentStudentLink(d, id) {
+  return exact(d, ['id', 'schoolId', 'parentUid', 'studentId', 'relationship', 'createdAt']) &&
+  d.id == id && isStr(d.parentUid, 1, 128) &&
+  isStr(d.studentId, 1, 80) && id == d.schoolId + '_' + d.parentUid + '_' + d.studentId &&
+  d.relationship in ['mother', 'father', 'guardian'];
+}
+
+match /parent_student_links/{linkId} {
+  allow read: if isSchoolMember(resource.data.schoolId) || isOwner(resource.data.parentUid) || isAdmin();
+  allow create, update: if isValidParentStudentLink(request.resource.data, linkId) && ((resource == null && (isSchoolAdmin(request.resource.data.schoolId) || isAdmin())) || (resource != null && (isSchoolAdmin(resource.data.schoolId) || isAdmin()) && unchanged(['id','schoolId','parentUid','studentId','createdAt'])));
+  allow delete: if isSchoolAdmin(resource.data.schoolId) || isAdmin();
+}
+
+match /classes/{classId} {
+  allow read: if isSchoolMember(resource.data.schoolId) || isAdmin();
+  allow create, update: if request.resource.data.size() <= 7 && request.resource.data.id == classId && ((resource == null && (isSchoolAdmin(request.resource.data.schoolId) || isAdmin())) || (resource != null && (isSchoolAdmin(resource.data.schoolId) || isAdmin()) && unchanged(['id', 'schoolId'])));
+  allow delete: if isSchoolAdmin(resource.data.schoolId) || isAdmin();
+}
+
+function isValidClassMembership(d, id) {
+  return hasOnly(d, ['id', 'schoolId', 'classId', 'uid', 'memberRole', 'studentId']) && hasReq(d, ['id', 'schoolId', 'classId', 'uid', 'memberRole']) &&
+  d.id == id && isStr(d.classId, 1, 80) &&
+  isStr(d.uid, 1, 128) && id == d.classId + '_' + d.uid &&
+  d.memberRole in ['teacher', 'student'] && optStr(d, 'studentId', 1, 80);
+}
+
+match /class_memberships/{membershipId} {
+  allow read: if isSchoolMember(resource.data.schoolId) || isAdmin();
+  allow create, update: if isValidClassMembership(request.resource.data, membershipId) && ((resource == null && (isSchoolAdmin(request.resource.data.schoolId) || isAdmin())) || (resource != null && (isSchoolAdmin(resource.data.schoolId) || isAdmin()) && unchanged(['id','schoolId','classId','uid'])));
+  allow delete: if isSchoolAdmin(resource.data.schoolId) || isAdmin();
+}
+
+function isValidStudent(d, id) {
+  return hasOnly(d, ['id', 'schoolId', 'classId', 'fullName', 'studentCode', 'userUid', 'guardianName', 'active', 'createdAt']) && hasReq(d, ['id', 'schoolId', 'classId', 'fullName', 'studentCode', 'guardianName', 'active', 'createdAt']) &&
+  d.id == id &&
+  isStr(d.classId, 1, 80) &&
+  d.active is bool;
+}
+
+match /students/{studentId} {
+  allow read: if isSchoolAdmin(resource.data.schoolId) ||
+  isAssignedTeacher(resource.data.schoolId, resource.data.classId) ||
+  isLinkedParent(resource.data.schoolId, studentId) ||
+  (hasSchoolRole(resource.data.schoolId, ['student']) &&
+  resource.data.get('userUid', '') == request.auth.uid);
+  allow create, update: if isValidStudent(request.resource.data, studentId) && ((resource == null && isSchoolAdmin(request.resource.data.schoolId)) || (resource != null && isSchoolAdmin(resource.data.schoolId) && unchanged(['id','schoolId','createdAt'])));
+  allow delete: if isSchoolAdmin(resource.data.schoolId);
+}
+
+match /fees/{feeId} {
+  allow read: if isSchoolAdmin(resource.data.schoolId) || isLinkedParent(resource.data.schoolId, resource.data.studentId) || isOwningStudent(resource.data.schoolId, resource.data.studentId);
+  allow create, update: if request.resource.data.size() <= 9 && request.resource.data.id == feeId && request.resource.data.expectedPesewas is int && request.resource.data.expectedPesewas > 0 && request.resource.data.expectedPesewas <= 100000000 && ((resource == null && isSchoolAdmin(request.resource.data.schoolId)) || (resource != null && isSchoolAdmin(resource.data.schoolId) && unchanged(['id', 'schoolId', 'studentId', 'createdAt'])));
+  allow delete: if false;
+}
+
+match /attendance/{attendanceId} {
+  allow read: if isSchoolAdmin(resource.data.schoolId) || isAssignedTeacher(resource.data.schoolId, resource.data.classId) || isLinkedParent(resource.data.schoolId, resource.data.studentId) || isOwningStudent(resource.data.schoolId, resource.data.studentId);
+  allow create, update: if request.resource.data.size() <= 10 && request.resource.data.id == attendanceId && request.resource.data.markedByUid == request.auth.uid && request.resource.data.status in ['present', 'late', 'absent', 'excused'] && ((resource == null && (isSchoolAdmin(request.resource.data.schoolId) || isAssignedTeacher(request.resource.data.schoolId, request.resource.data.classId))) || (resource != null && (isSchoolAdmin(resource.data.schoolId) || isAssignedTeacher(resource.data.schoolId, resource.data.classId)) && unchanged(['id', 'schoolId', 'classId', 'studentId', 'date'])));
+  allow delete: if isSchoolAdmin(resource.data.schoolId);
+}
+
+function isValidResult(d, id) {
+  return exact(d, ['id', 'schoolId', 'studentId', 'classId', 'subject', 'termLabel', 'classScore', 'examScore', 'totalScore', 'grade', 'remark', 'teacherUid', 'publishedAt']) &&
+  d.id == id &&
+  isStr(d.studentId, 1, 80) && isStr(d.classId, 1, 80) && d.classScore is int && d.classScore >= 0 && d.classScore <= 30 &&
+  d.examScore is int && d.examScore >= 0 && d.examScore <= 70 &&
+  d.totalScore is int && d.totalScore == d.classScore + d.examScore;
+}
+
+match /results/{resultId} {
+  allow read: if isSchoolAdmin(resource.data.schoolId) ||
+  isAssignedTeacher(resource.data.schoolId, resource.data.classId) ||
+  isLinkedParent(resource.data.schoolId, resource.data.studentId) ||
+  isOwningStudent(resource.data.schoolId, resource.data.studentId);
+  allow create, update: if isValidResult(request.resource.data, resultId) && ((resource == null && (isSchoolAdmin(request.resource.data.schoolId) || (isAssignedTeacher(request.resource.data.schoolId, request.resource.data.classId) && request.resource.data.teacherUid == request.auth.uid))) || (resource != null && (isSchoolAdmin(resource.data.schoolId) || (isAssignedTeacher(resource.data.schoolId, resource.data.classId) && request.resource.data.teacherUid == request.auth.uid)) && unchanged(['id','schoolId','studentId','classId'])));
+  allow delete: if isSchoolAdmin(resource.data.schoolId);
+}
+
+match /assignments/{assignmentId} {
+  allow read: if isSchoolMember(resource.data.schoolId) || isAdmin();
+  allow create, update: if request.resource.data.size() <= 10 && request.resource.data.id == assignmentId && ((resource == null && (isSchoolAdmin(request.resource.data.schoolId) || (isAssignedTeacher(request.resource.data.schoolId, request.resource.data.classId) && request.resource.data.teacherUid == request.auth.uid))) || (resource != null && (isSchoolAdmin(resource.data.schoolId) || (isAssignedTeacher(resource.data.schoolId, resource.data.classId) && resource.data.teacherUid == request.auth.uid)) && unchanged(['id', 'schoolId', 'classId', 'teacherUid', 'createdAt'])));
+  allow delete: if isSchoolAdmin(resource.data.schoolId) || (isAssignedTeacher(resource.data.schoolId, resource.data.classId) && resource.data.teacherUid == request.auth.uid);
+}
+
+// ---------- App 15: CreditBook GH (2 collections — Append-Only Debt Ledger) ----------
+function isValidCreditTx(d, id) {
+  return hasOnly(d, ['id', 'businessId', 'customerId', 'entryType', 'amountPesewas', 'itemsSummary', 'dueDate', 'reversesEntryId', 'reversalReason', 'recordedByUid', 'recordedByName', 'businessDate', 'createdAt', 'note']) && hasReq(d, ['businessId', 'entryType', 'amountPesewas', 'itemsSummary', 'dueDate', 'recordedByUid']) &&
+  optId(d, id, 128) &&
+  d.entryType in ['CREDIT', 'CREDIT_REVERSAL'] &&
+  d.amountPesewas is int && d.amountPesewas > 0 && d.amountPesewas <= 1000000000 && isYmd(d.dueDate) && isStr(d.recordedByUid, 1, 128) &&
+  optStr(d, 'reversesEntryId', 0, 128) && optStr(d, 'reversalReason', 0, 500) &&
+  (d.entryType == 'CREDIT' || (isStr(d.reversesEntryId, 1, 128) && isStr(d.reversalReason, 3, 500)));
+}
+
+match /credit_transactions/{txId} {
+  allow read: if isBusinessMember(resource.data.businessId);
+  allow create: if isBusinessMember(request.resource.data.businessId) &&
+  request.resource.data.recordedByUid == request.auth.uid &&
+  isValidCreditTx(request.resource.data, txId);
+  allow update, delete: if false;
+}
+
+function isValidReminder(d, id) {
+  return hasOnly(d, ['id', 'businessId', 'customerId', 'customerName', 'customerPhone', 'channel', 'messageText', 'snapshotBalancePesewas', 'createdByUid', 'createdByName', 'createdAt']) && hasReq(d, ['businessId', 'channel', 'messageText', 'snapshotBalancePesewas', 'createdByUid']) &&
+  optId(d, id, 128) &&
+  d.channel in ['WHATSAPP', 'SMS', 'CALL_LOG'] &&
+  d.snapshotBalancePesewas is int && d.snapshotBalancePesewas >= 0 &&
+  d.snapshotBalancePesewas <= 10000000000 && isStr(d.createdByUid, 1, 128);
+}
+
+match /reminders/{reminderId} {
+  allow read: if isBusinessMember(resource.data.businessId);
+  allow create: if isBusinessMember(request.resource.data.businessId) &&
+  request.resource.data.createdByUid == request.auth.uid &&
+  isValidReminder(request.resource.data, reminderId);
+  allow update, delete: if false;
+}
+
+// ---------- App 16: SusuManager Ghana (4 collections) ----------
+function isValidGroup(d, id) {
+  return hasOnly(d, ['id', 'ownerUid', 'name', 'groupType', 'location', 'cycleName', 'frequency', 'standardContributionPesewas', 'custodyDisclaimerAccepted', 'status', 'createdAt', 'updatedAt']) && hasReq(d, ['id', 'ownerUid', 'name', 'groupType', 'location', 'cycleName', 'frequency', 'standardContributionPesewas', 'custodyDisclaimerAccepted', 'status', 'createdAt']) &&
+  d.id == id && isStr(d.ownerUid, 1, 128) &&
+  d.groupType in ['ROTATING_SUSU', 'WELFARE_ASSOCIATION', 'INDIVIDUAL_COLLECTOR'] &&
+  d.frequency in ['DAILY', 'WEEKLY', 'MONTHLY'] &&
+  posPesewas(d.standardContributionPesewas) && d.custodyDisclaimerAccepted == true &&
+  d.status in ['active', 'archived'];
+}
+
+match /groups/{groupId} {
+  allow read: if isGroupMember(groupId) || isDocOwnerField();
+  allow create, update: if isValidGroup(request.resource.data, groupId) && ((resource == null && isSignedIn() && request.resource.data.ownerUid == request.auth.uid) || (resource != null && isGroupOwner(groupId) && unchanged(['id', 'ownerUid', 'createdAt'])));
+  allow delete: if false;
+}
+
+function isValidGroupMember(d, id) {
+  return hasOnly(d, ['id', 'groupId', 'uid', 'memberName', 'phone', 'memberEmail', 'role', 'rotationOrder', 'active', 'addedByUid', 'createdAt', 'updatedAt']) && hasReq(d, ['id', 'groupId', 'uid', 'memberName', 'role', 'rotationOrder', 'active', 'addedByUid', 'createdAt']) &&
+  d.id == id && optStr(d, 'phone', 0, 30) &&
+  (!('memberEmail' in d) || d.memberEmail == null || d.memberEmail == '' || isEmail(d.memberEmail)) &&
+  d.role in ['owner', 'treasurer', 'member'] && d.rotationOrder is int &&
+  d.rotationOrder >= 1 && d.rotationOrder <= 10000 && d.active is bool && (
+  (d.uid != null && isStr(d.uid, 1, 128) && id == d.groupId + '_' + d.uid) ||
+  (d.uid == null && d.role == 'member' && id.size() > d.groupId.size() + 1 &&
+  id[0:d.groupId.size() + 1] == d.groupId + '_')
+);
+}
+
+match /group_members/{memberDocId} {
+  allow read: if isSignedIn() && (
+  (resource.data.uid is string && resource.data.uid == request.auth.uid) ||
+  isGroupMember(resource.data.groupId)
+);
+allow create, update: if isValidGroupMember(request.resource.data, memberDocId) && ((resource == null && isSignedIn() && request.resource.data.addedByUid == request.auth.uid && ((request.resource.data.uid == request.auth.uid && request.resource.data.role == 'owner' && request.resource.data.active == true && isInitialGrpOwnerBootstrap(request.resource.data.groupId)) || isGroupOwner(request.resource.data.groupId))) || (resource != null && isGroupOwner(resource.data.groupId) && unchanged(['id','groupId','uid','createdAt'])));
+allow delete: if false;
+}
+
+match /schedules/{scheduleId} {
+  allow read: if isGroupMember(resource.data.groupId);
+  allow create, update: if request.resource.data.size() <= 15 && request.resource.data.id == scheduleId && posPesewas(request.resource.data.expectedAmountPesewas) && ((resource == null && isGroupOfficer(request.resource.data.groupId) && request.resource.data.createdByUid == request.auth.uid) || (resource != null && isGroupOfficer(resource.data.groupId) && unchanged(['id', 'groupId', 'createdByUid', 'createdAt'])));
+  allow delete: if false;
+}
+
+function isValidPayout(d, id) {
+  return hasOnly(d, ['id', 'groupId', 'beneficiaryMemberId', 'beneficiaryName', 'scheduleId', 'entryType', 'amountPesewas', 'method', 'witnessNote', 'reversesEntryId', 'reversalReason', 'recordedByUid', 'recordedByName', 'businessDate', 'createdAt']) && hasReq(d, ['id', 'groupId', 'beneficiaryMemberId', 'beneficiaryName', 'entryType', 'amountPesewas', 'method', 'witnessNote', 'reversesEntryId', 'reversalReason', 'recordedByUid', 'recordedByName', 'businessDate', 'createdAt']) &&
+  d.id == id &&
+  d.entryType in ['PAYOUT', 'PAYOUT_REVERSAL'] && posPesewas(d.amountPesewas) &&
+  d.method in ['CASH_RECORD', 'MOMO_RECORD', 'BANK_SLIP_RECORD'] && isStr(d.recordedByUid, 1, 128) && isYmd(d.businessDate) && (
+  (d.entryType == 'PAYOUT' && d.reversesEntryId == null && d.reversalReason == null) ||
+  (d.entryType == 'PAYOUT_REVERSAL' && isStr(d.reversesEntryId, 1, 128) && isStr(d.reversalReason, 1, 500))
+);
+}
+
+match /payouts/{payoutId} {
+  allow read: if isGroupMember(resource.data.groupId);
+  allow create: if isGroupOfficer(request.resource.data.groupId) &&
+  request.resource.data.recordedByUid == request.auth.uid &&
+  isValidPayout(request.resource.data, payoutId);
+  allow update, delete: if false;
+}
+
+// ---------- App 17: ChopMoney (5 collections) ----------
+
+match /households/{householdId} {
+  allow read: if isHouseholdMember(householdId);
+  allow create, update: if isHouseholdMember(householdId) && request.resource.data.size() <= 8 && request.resource.data.id == householdId && request.resource.data.currency == 'GHS' && ((resource == null && request.resource.data.ownerUid == request.auth.uid) || (resource != null && resource.data.ownerUid == request.auth.uid && unchanged(['id', 'ownerUid', 'createdAt'])));
+  allow delete: if isHouseholdMember(householdId) && resource.data.ownerUid == request.auth.uid;
+}
+
+function isValidHouseholdMember(d, id) {
+  return exact(d, ['id', 'householdId', 'uid', 'displayName', 'memberRole', 'canViewBills', 'canViewIncomeAndSavings', 'canViewMonthlyReport', 'canAddExpense', 'active', 'updatedAt']) &&
+  d.id == id && isStr(d.uid, 1, 128) &&
+  id == d.householdId + '_' + d.uid &&
+  d.memberRole in ['owner', 'member'] && d.canViewBills is bool &&
+  d.canViewIncomeAndSavings is bool && d.canViewMonthlyReport is bool &&
+  d.canAddExpense is bool && d.active is bool;
+}
+
+match /household_members/{memberId} {
+  allow read: if isHouseholdMember(resource.data.householdId);
+  allow create, update: if isValidHouseholdMember(request.resource.data, memberId) && ((resource == null && isHouseholdOwner(request.resource.data.householdId)) || (resource != null && isHouseholdOwner(resource.data.householdId) && unchanged(['id','householdId','uid','memberRole'])));
+  allow delete: if isHouseholdOwner(resource.data.householdId) && resource.data.uid != request.auth.uid;
+}
+
+function isValidIncome17(d, id) {
+  return exact(d, ['id', 'householdId', 'contributorName', 'sourceLabel', 'amountPesewas', 'receivedDate', 'recordedByUid', 'createdAt']) &&
+  d.id == id && posPesewas(d.amountPesewas) && isYmd(d.receivedDate) &&
+  isStr(d.recordedByUid, 1, 128);
+}
+
+match /income/{incomeId} {
+  allow read: if canViewIncomeAndSavings(resource.data.householdId);
+  allow create, update: if isValidIncome17(request.resource.data, incomeId) && ((resource == null && isActiveHouseholdOwner(request.resource.data.householdId) && request.resource.data.recordedByUid == request.auth.uid) || (resource != null && isActiveHouseholdOwner(resource.data.householdId) && unchanged(['id','householdId','recordedByUid','createdAt'])));
+  allow delete: if isActiveHouseholdOwner(resource.data.householdId);
+}
+
+match /shopping_lists/{itemId} {
+  allow read: if isHouseholdMember(resource.data.householdId);
+  allow create, update: if request.resource.data.size() <= 8 && request.resource.data.id == itemId && posPesewas(request.resource.data.estimatedPesewas) && ((resource == null && isHouseholdMember(request.resource.data.householdId)) || (resource != null && isHouseholdMember(resource.data.householdId) && unchanged(['id', 'householdId'])));
+  allow delete: if isHouseholdMember(resource.data.householdId);
+}
+match /system_categories/{catId} {
+  allow read: if true;
+  allow create, update: if isAdmin() && request.resource.data.size() <= 5 &&
+  request.resource.data.id == catId && (resource == null || unchanged(['id']));
+  allow delete: if isAdmin();
+}
+
+// ---------- App 18: FloodWatch Ghana (4 collections) ----------
+match /roads/{id} {
+  allow read: if true;
+  allow create, update: if isStaff() && request.resource.data.size() <= 6 &&
+  request.resource.data.id == id && (resource == null || unchanged(['id']));
+  allow delete: if isStaff();
+}
+match /severity_levels/{id} {
+  allow read: if true;
+  allow create, update: if isStaff() && request.resource.data.size() <= 8 &&
+  optId(request.resource.data, id, 64) && (resource == null || unchanged(['id']));
+  allow delete: if isStaff();
+}
+
+match /flood_reports/{reportId} {
+  allow read: if isStaff() || resource.data.moderationStatus == 'active';
+  allow create, update: if request.resource.data.size() <= 14 && request.resource.data.id == reportId && isValidSeverity(request.resource.data.severity) && request.resource.data.moderationStatus in ['active', 'hidden'] && ((resource == null && isSignedIn() && request.resource.data.reporterUid == request.auth.uid && request.resource.data.moderationStatus == 'active') || (resource != null && isStaff() && onlyChanged(['moderationStatus', 'severity'])));
+  allow delete: if false;
+}
+
+function isValidConfirmation(d, id) {
+  return exact(d, ['id', 'reportId', 'uid', 'kind', 'note', 'createdAt']) &&
+  isStr(d.reportId, 1, 64) && isStr(d.uid, 1, 128) &&
+  d.id == id && d.id == d.reportId + '_' + d.uid &&
+  d.kind in ['still_flooded', 'water_receded'];
+}
+
+match /community_confirmations/{id} {
+  allow read: if true;
+  allow create: if isSignedIn() && request.resource.data.uid == request.auth.uid &&
+  isValidConfirmation(request.resource.data, id);
+  allow update: if false;
+  allow delete: if isStaff();
+}
+
+// ---------- App 19: DeliveryAddress GH (5 collections — Strict Owner Privacy, Act 843) ----------
+function isValidAddress(d, id) {
+  return hasOnly(d, ['id', 'ownerUid', 'label', 'ghanaPostGps', 'area', 'city', 'region', 'lat', 'lng', 'landmark', 'buildingDescription', 'entrancePhotoLink', 'deliveryInstructions', 'updatedAt']) && hasReq(d, ['id', 'ownerUid', 'label', 'ghanaPostGps', 'area', 'city', 'region', 'lat', 'lng', 'landmark', 'buildingDescription', 'deliveryInstructions', 'updatedAt']) &&
+  d.id == id && isStr(d.ownerUid, 1, 128) &&
+  isGhanaPostGps(d.ghanaPostGps) && isLat(d.lat) && isLng(d.lng) &&
+  (!('entrancePhotoLink' in d) || isHttpsUrl(d.entrancePhotoLink, 500));
+}
+
+match /addresses/{addressId} {
+  allow read, delete: if isDocOwnerField();
+  allow create, update: if isValidAddress(request.resource.data, addressId) && ((resource == null && isSignedIn() && request.resource.data.ownerUid == request.auth.uid) || (resource != null && isDocOwnerField() && unchanged(['id','ownerUid'])));
+
+}
+
+function isValidLandmark(d, id) {
+  return hasOnly(d, ['id', 'ownerUid', 'addressId', 'label', 'title', 'landmark', 'description', 'ghanaPostGps', 'entrancePhotoLink', 'lat', 'lng', 'createdAt', 'updatedAt']) && hasReq(d, ['ownerUid']) && isStr(d.ownerUid, 1, 128) && optId(d, id, 100) &&
+  (!('ghanaPostGps' in d) || isGhanaPostGps(d.ghanaPostGps)) &&
+  (!('entrancePhotoLink' in d) || isHttpsUrl(d.entrancePhotoLink, 500)) &&
+  (!('lat' in d) || isLat(d.lat)) && (!('lng' in d) || isLng(d.lng));
+}
+
+match /landmarks/{landmarkId} {
+  allow read, delete: if isDocOwnerField();
+  allow create, update: if isValidLandmark(request.resource.data, landmarkId) && ((resource == null && isSignedIn() && request.resource.data.ownerUid == request.auth.uid) || (resource != null && isDocOwnerField() && unchanged(['id','ownerUid'])));
+
+}
+
+function isValidDeliveryNote(d, id) {
+  return hasOnly(d, ['id', 'ownerUid', 'addressId', 'title', 'note', 'deliveryInstructions', 'ghanaPostGps', 'entrancePhotoLink', 'createdAt', 'updatedAt']) && hasReq(d, ['ownerUid']) && isStr(d.ownerUid, 1, 128) && optId(d, id, 100) &&
+  (!('ghanaPostGps' in d) || isGhanaPostGps(d.ghanaPostGps)) &&
+  (!('entrancePhotoLink' in d) || isHttpsUrl(d.entrancePhotoLink, 500));
+}
+
+match /delivery_notes/{noteId} {
+  allow read, delete: if isDocOwnerField();
+  allow create, update: if isValidDeliveryNote(request.resource.data, noteId) && ((resource == null && isSignedIn() && request.resource.data.ownerUid == request.auth.uid) || (resource != null && isDocOwnerField() && unchanged(['id','ownerUid'])));
+
+}
+
+function isValidSharedAddress(d, token) {
+  return hasOnly(d, ['token', 'label', 'area', 'city', 'ghanaPostGps', 'lat', 'lng', 'landmark', 'buildingDescription', 'entrancePhotoLink', 'deliveryInstructions', 'expiresAt', 'revoked', 'createdAt']) && hasReq(d, ['token', 'label', 'area', 'city', 'expiresAt', 'revoked', 'createdAt']) &&
+  !('ownerUid' in d) && !('addressId' in d) &&
+  d.token == token && isStr(token, 24, 128) &&
+  (!('ghanaPostGps' in d) || isGhanaPostGps(d.ghanaPostGps)) &&
+  (!('lat' in d) || isLat(d.lat)) && (!('lng' in d) || isLng(d.lng)) &&
+  (!('entrancePhotoLink' in d) || isHttpsUrl(d.entrancePhotoLink, 500)) && d.revoked is bool;
+}
+
+match /shared_addresses/{token} {
+  allow get: if (resource != null && resource.data.revoked == false) || isShareTokenOwner(token);
+  allow list: if false;
+  allow create, update: if isValidSharedAddress(request.resource.data, token) && ((resource == null && isSignedIn() && request.resource.data.revoked == false && (!exists(/databases/$(database)/documents/share_tokens/$(token)) || get(/databases/$(database)/documents/share_tokens/$(token)).data.ownerUid == request.auth.uid)) || (resource != null && (isShareTokenOwner(token) || isAdmin()) && onlyChanged(['revoked']) && request.resource.data.revoked == true));
+  allow delete: if false;
+}
+
+function isValidShareToken(d, token) {
+  return exact(d, ['token', 'ownerUid', 'addressId', 'addressLabel', 'expiresAt', 'revoked', 'createdAt']) &&
+  d.token == token && isStr(token, 24, 128) && isStr(d.ownerUid, 1, 128) && d.revoked is bool;
+}
+
+match /share_tokens/{token} {
+  allow read: if isDocOwnerField() || isAdmin();
+  allow create, update: if isValidShareToken(request.resource.data, token) && ((resource == null && isSignedIn() && request.resource.data.ownerUid == request.auth.uid && request.resource.data.revoked == false) || (resource != null && (isDocOwnerField() || isAdmin()) && unchanged(['token','ownerUid','addressId','addressLabel','expiresAt','createdAt']) && request.resource.data.revoked == true));
+  allow delete: if false;
+}
+
+// ---------- App 20: EventContribute (4 collections) ----------
+
+match /events/{eventId} {
+  allow read: if isEventMember(eventId) || isDocOwnerField();
+  allow create, update: if request.resource.data.size() <= 13 && request.resource.data.id == eventId && nnPesewas(request.resource.data.defaultExpectedPerMemberPesewas) && nnPesewas(request.resource.data.targetBudgetPesewas) && ((resource == null && isSignedIn() && request.resource.data.ownerUid == request.auth.uid) || (resource != null && isEventOwner(eventId) && unchanged(['id', 'ownerUid', 'createdAt'])));
+  allow delete: if false;
+}
+
+function isValidEventMember(d, id) {
+  return hasOnly(d, ['id', 'eventId', 'uid', 'fullName', 'phone', 'memberEmail', 'familyOrGroupBranch', 'role', 'expectedContributionPesewas', 'active', 'addedByUid', 'createdAt', 'updatedAt']) && hasReq(d, ['id', 'eventId', 'uid', 'fullName', 'role', 'expectedContributionPesewas', 'active', 'addedByUid', 'createdAt']) &&
+  d.id == id && optStr(d, 'phone', 0, 30) &&
+  (!('memberEmail' in d) || d.memberEmail == null || d.memberEmail == '' || isEmail(d.memberEmail)) &&
+  d.role in ['owner', 'treasurer', 'organiser', 'viewer'] &&
+  nnPesewas(d.expectedContributionPesewas) && d.active is bool && (
+  (d.uid != null && isStr(d.uid, 1, 128) && id == d.eventId + '_' + d.uid) ||
+  (d.uid == null && d.role == 'viewer' && id.size() > d.eventId.size() + 1 &&
+  id[0:d.eventId.size() + 1] == d.eventId + '_')
+);
+}
+
+match /event_members/{memberDocId} {
+  allow read: if isSignedIn() && (
+  (resource.data.uid is string && resource.data.uid == request.auth.uid) ||
+  isEventMember(resource.data.eventId)
+);
+allow create, update: if isValidEventMember(request.resource.data, memberDocId) && ((resource == null && isSignedIn() && request.resource.data.addedByUid == request.auth.uid && (isInitialEvtOwnerBootstrap(request.resource.data.eventId) || isEventOwner(request.resource.data.eventId) || (isCommitteeOfficer(request.resource.data.eventId) && request.resource.data.role == 'viewer'))) || (resource != null && isEventOwner(resource.data.eventId) && unchanged(['id','eventId','uid','createdAt'])));
+allow delete: if false;
+}
+
+function isValidOrganiser(d, id) {
+  return hasOnly(d, ['id', 'eventId', 'uid', 'fullName', 'committeeRole', 'role', 'active', 'assignedByUid', 'createdAt', 'updatedAt']) && hasReq(d, ['id', 'eventId', 'uid', 'fullName', 'committeeRole', 'role', 'active', 'assignedByUid', 'createdAt']) &&
+  d.id == id &&
+  isStr(d.uid, 1, 128) && id == d.eventId + '_' + d.uid &&
+  d.role in ['owner', 'treasurer', 'organiser'] && d.active is bool;
+}
+
+match /organisers/{organiserId} {
+  allow read: if isSignedIn() && (isEventMember(resource.data.eventId) || resource.data.uid == request.auth.uid);
+  allow create, update: if isValidOrganiser(request.resource.data, organiserId) && ((resource == null && isSignedIn() && request.resource.data.assignedByUid == request.auth.uid && (isEventOwner(request.resource.data.eventId) || isInitialEvtOwnerBootstrap(request.resource.data.eventId))) || (resource != null && isEventOwner(resource.data.eventId) && unchanged(['id','eventId','uid','createdAt'])));
+  allow delete: if false;
+}
+
+function isValidPledge(d, id) {
+  return hasOnly(d, ['id', 'eventId', 'memberId', 'contributorName', 'contributorPhone', 'entryType', 'amountPesewas', 'dueDate', 'note', 'reversesEntryId', 'reversalReason', 'recordedByUid', 'recordedByName', 'businessDate', 'createdAt']) && hasReq(d, ['id', 'eventId', 'contributorName', 'entryType', 'amountPesewas', 'dueDate', 'reversesEntryId', 'reversalReason', 'recordedByUid', 'recordedByName', 'businessDate', 'createdAt']) &&
+  d.id == id &&
+  d.entryType in ['PLEDGE', 'PLEDGE_REVERSAL'] && posPesewas(d.amountPesewas) &&
+  isYmd(d.dueDate) && isStr(d.recordedByUid, 1, 128) && isYmd(d.businessDate) && (
+  (d.entryType == 'PLEDGE' && d.reversesEntryId == null && d.reversalReason == null) ||
+  (d.entryType == 'PLEDGE_REVERSAL' && isStr(d.reversesEntryId, 1, 128) && isStr(d.reversalReason, 1, 500))
+);
+}
+
+match /pledges/{pledgeId} {
+  allow read: if isEventMember(resource.data.eventId);
+  allow create: if isCommitteeOfficer(request.resource.data.eventId) &&
+  request.resource.data.recordedByUid == request.auth.uid &&
+  isValidPledge(request.resource.data, pledgeId);
+  allow update, delete: if false;
+}
+// Section 5: Default Deny Catch-All
+match /{document=**} {
+  allow read, write: if false;
+}
+}
+}
